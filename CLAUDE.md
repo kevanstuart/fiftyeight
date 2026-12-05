@@ -1,0 +1,5 @@
+## Multi-Account & Investment Architecture
+1. **Supported Accounts:** `cheque` (primary operational), `credit_card` (daily points spend + subscriptions), `virtual_card` (legacy/dormant), `notice_education` (Notice Deposit), `mm_vacation` (Money Market), and `mm_general` (Money Market).
+2. **Subscription Workflow:** Subscriptions bill directly to `credit_card` to avoid top-up friction while earning points. Categorized under `solo_fixed` (streaming/subs).
+3. **Transfer De-duplication:** Transfers between registered accounts (`cheque` -> `credit_card`, `cheque` -> `mm_general`) are flagged as `transfer` and link matching outflow/inflow records via a shared `transfer_group_id`.
+4. **Investment Ledger:** Sweeps to Notice Deposit or Money Market accounts count toward monthly `savings_target` progress in budget reporting while increasing liquid account balances.
