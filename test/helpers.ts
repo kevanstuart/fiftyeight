@@ -1,0 +1,181 @@
+import { readFile } from "node:fs/promises";
+import type { Ledger } from "../src/types.ts";
+
+const FIXTURE_URL = new URL("./fixtures/valid-ledger.json", import.meta.url);
+
+/** A fresh copy of the made-up valid ledger fixture. */
+export async function loadFixture(): Promise<Ledger> {
+  return JSON.parse(await readFile(FIXTURE_URL, "utf8")) as Ledger;
+}
+
+// Mutations deliberately break the Ledger type, so they work on untyped JSON.
+type Json = any;
+
+export interface BrokenLedgerCase {
+  name: string;
+  /** Mutates a fresh copy of the valid fixture in place. */
+  breakLedger: (ledger: Json) => void;
+  /** JSON Pointer the validation issue must point at. */
+  expectedPath: string;
+}
+
+/** Each case breaks one rule written in the JSON schema. */
+export const SCHEMA_RULE_CASES: BrokenLedgerCase[] = [
+  {
+    name: "wrong schema version",
+    breakLedger: (l) => (l.schema_version = 2),
+    expectedPath: "/schema_version",
+  },
+  {
+    name: "non-integer amount",
+    breakLedger: (l) => (l.transactions[0].amount_cents = 12.5),
+    expectedPath: "/transactions/0/amount_cents",
+  },
+  {
+    name: "unknown account id",
+    breakLedger: (l) => (l.transactions[0].account_id = "savings_pocket"),
+    expectedPath: "/transactions/0/account_id",
+  },
+  {
+    name: "unknown field",
+    breakLedger: (l) => (l.transactions[0].memo = "not in the schema"),
+    expectedPath: "/transactions/0",
+  },
+  {
+    name: "expense without a split",
+    breakLedger: (l) => delete l.transactions[1].split,
+    expectedPath: "/transactions/1",
+  },
+  {
+    name: "split on a non-expense",
+    breakLedger: (l) => (l.transactions[0].split = "solo"),
+    expectedPath: "/transactions/0",
+  },
+  {
+    name: "income without a category",
+    breakLedger: (l) => delete l.transactions[0].category,
+    expectedPath: "/transactions/0",
+  },
+  {
+    name: "transfer without a group",
+    breakLedger: (l) => delete l.transactions[5].transfer_group_id,
+    expectedPath: "/transactions/5",
+  },
+  {
+    name: "transfer group on a non-transfer",
+    breakLedger: (l) => (l.transactions[0].transfer_group_id = "g9"),
+    expectedPath: "/transactions/0",
+  },
+  {
+    name: "dedupe hash without an occurrence",
+    breakLedger: (l) => delete l.transactions[1].dedupe_occurrence,
+    expectedPath: "/transactions/1",
+  },
+  {
+    name: "malformed dedupe hash",
+    breakLedger: (l) => (l.transactions[1].dedupe_hash = "ABC123"),
+    expectedPath: "/transactions/1/dedupe_hash",
+  },
+  {
+    name: "date that does not exist",
+    breakLedger: (l) => (l.transactions[0].posted_date = "2026-02-30"),
+    expectedPath: "/transactions/0/posted_date",
+  },
+  {
+    name: "invalid budget period",
+    breakLedger: (l) => (l.budget_periods[0].id = "2026-13"),
+    expectedPath: "/budget_periods/0/id",
+  },
+  {
+    name: "negative category limit",
+    breakLedger: (l) => (l.budget_periods[0].category_limits.groceries = -1),
+    expectedPath: "/budget_periods/0/category_limits/groceries",
+  },
+  {
+    name: "split share above 100%",
+    breakLedger: (l) => (l.settings.reconciliation.user_share_bps = 10001),
+    expectedPath: "/settings/reconciliation/user_share_bps",
+  },
+  {
+    name: "settled reconciliation without finalized_at",
+    breakLedger: (l) => delete l.reconciliations[0].finalized_at,
+    expectedPath: "/reconciliations/0",
+  },
+  {
+    name: "missing top-level collection",
+    breakLedger: (l) => delete l.external_holdings,
+    expectedPath: "",
+  },
+];
+
+/** Each case passes the JSON schema but breaks a cross-record ledger rule. */
+export const LEDGER_RULE_CASES: BrokenLedgerCase[] = [
+  {
+    name: "duplicate transaction id",
+    breakLedger: (l) => (l.transactions[2].id = "t1"),
+    expectedPath: "/transactions/2/id",
+  },
+  {
+    name: "duplicate reconciliation period",
+    breakLedger: (l) => l.reconciliations.push(structuredClone(l.reconciliations[0])),
+    expectedPath: "/reconciliations/1/period_id",
+  },
+  {
+    name: "unknown transaction category",
+    breakLedger: (l) => (l.transactions[2].category = "takeaways"),
+    expectedPath: "/transactions/2/category",
+  },
+  {
+    name: "unknown category in budget limits",
+    breakLedger: (l) => (l.budget_periods[0].category_limits.takeaways = 1000),
+    expectedPath: "/budget_periods/0/category_limits/takeaways",
+  },
+  {
+    name: "unknown spouse expense category",
+    breakLedger: (l) => (l.spouse_expenses[0].category = "takeaways"),
+    expectedPath: "/spouse_expenses/0/category",
+  },
+  {
+    name: "unregistered account",
+    breakLedger: (l) => {
+      l.accounts = l.accounts.filter((account: Json) => account.id !== "mm_vacation");
+      l.savings_goals[0].account_id = "mm_vacation";
+    },
+    expectedPath: "/savings_goals/0/account_id",
+  },
+  {
+    name: "one-sided transfer",
+    breakLedger: (l) => l.transactions.splice(6, 1),
+    expectedPath: "/transactions/5/transfer_group_id",
+  },
+  {
+    name: "transfer legs of different sizes",
+    breakLedger: (l) => (l.transactions[6].amount_cents = 499999),
+    expectedPath: "/transactions/5/transfer_group_id",
+  },
+  {
+    name: "transfer with two outflows",
+    breakLedger: (l) => (l.transactions[6].amount_cents = -500000),
+    expectedPath: "/transactions/5/transfer_group_id",
+  },
+  {
+    name: "transfer within one account",
+    breakLedger: (l) => (l.transactions[6].account_id = "cheque"),
+    expectedPath: "/transactions/5/transfer_group_id",
+  },
+  {
+    name: "repeated dedupe hash and occurrence",
+    breakLedger: (l) => (l.transactions[3].dedupe_hash = l.transactions[1].dedupe_hash),
+    expectedPath: "/transactions/3/dedupe_occurrence",
+  },
+  {
+    name: "settlement link to a non-settlement",
+    breakLedger: (l) => (l.reconciliations[0].settlement_transaction_ids = ["t1"]),
+    expectedPath: "/reconciliations/0/settlement_transaction_ids/0",
+  },
+  {
+    name: "settlement link to a missing transaction",
+    breakLedger: (l) => (l.reconciliations[0].settlement_transaction_ids = ["t99"]),
+    expectedPath: "/reconciliations/0/settlement_transaction_ids/0",
+  },
+];
