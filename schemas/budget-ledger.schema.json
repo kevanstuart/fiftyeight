@@ -1,0 +1,321 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fiftyeight.local/schemas/budget-ledger.schema.json",
+  "title": "fiftyeight budget ledger",
+  "description": "Personal budget ledger: accounts, transactions, budget periods, 58/42 spouse reconciliations, savings goals, debts and external holdings. All amounts are integer ZAR cents.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "currency",
+    "settings",
+    "accounts",
+    "categories",
+    "budget_periods",
+    "transactions",
+    "spouse_expenses",
+    "reconciliations",
+    "savings_goals",
+    "debts",
+    "external_holdings"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "currency": { "const": "ZAR" },
+    "settings": { "$ref": "#/$defs/settings" },
+    "accounts": { "type": "array", "items": { "$ref": "#/$defs/account" } },
+    "categories": { "type": "array", "items": { "$ref": "#/$defs/category" } },
+    "budget_periods": { "type": "array", "items": { "$ref": "#/$defs/budget_period" } },
+    "transactions": { "type": "array", "items": { "$ref": "#/$defs/transaction" } },
+    "spouse_expenses": { "type": "array", "items": { "$ref": "#/$defs/spouse_expense" } },
+    "reconciliations": { "type": "array", "items": { "$ref": "#/$defs/reconciliation" } },
+    "savings_goals": { "type": "array", "items": { "$ref": "#/$defs/savings_goal" } },
+    "debts": { "type": "array", "items": { "$ref": "#/$defs/debt" } },
+    "external_holdings": { "type": "array", "items": { "$ref": "#/$defs/external_holding" } }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "text": { "type": "string", "minLength": 1 },
+    "cents": { "type": "integer" },
+    "non_negative_cents": { "type": "integer", "minimum": 0 },
+    "basis_points": { "type": "integer", "minimum": 0, "maximum": 10000 },
+    "date": { "type": "string", "format": "date" },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "period_id": {
+      "type": "string",
+      "pattern": "^\\d{4}-(0[1-9]|1[0-2])$"
+    },
+    "account_id": {
+      "enum": ["cheque", "credit_card", "virtual_card", "notice_education", "mm_vacation", "mm_general"]
+    },
+    "account_type": {
+      "enum": ["cheque", "credit_card", "notice_deposit", "money_market"]
+    },
+    "account_status": { "enum": ["active", "dormant", "closed"] },
+    "pillar": { "enum": ["income", "fixed", "variable", "savings", "debt"] },
+    "transaction_kind": {
+      "enum": ["income", "expense", "savings", "transfer", "settlement", "fee"]
+    },
+    "split": { "enum": ["solo", "shared"] },
+
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reconciliation", "pay_schedules", "categorization_rules"],
+      "properties": {
+        "reconciliation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["user_share_bps", "spouse_paid_user_share_bps"],
+          "properties": {
+            "user_share_bps": { "$ref": "#/$defs/basis_points" },
+            "spouse_paid_user_share_bps": { "$ref": "#/$defs/basis_points" }
+          }
+        },
+        "pay_schedules": { "type": "array", "items": { "$ref": "#/$defs/pay_schedule" } },
+        "categorization_rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/categorization_rule" }
+        }
+      }
+    },
+    "pay_schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "payday_day", "effective_from"],
+      "properties": {
+        "source": { "$ref": "#/$defs/text" },
+        "payday_day": { "type": "integer", "minimum": 1, "maximum": 31 },
+        "effective_from": { "$ref": "#/$defs/date" },
+        "effective_until": { "$ref": "#/$defs/date" }
+      }
+    },
+    "categorization_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["match", "kind"],
+      "properties": {
+        "match": { "$ref": "#/$defs/text" },
+        "kind": { "$ref": "#/$defs/transaction_kind" },
+        "category": { "$ref": "#/$defs/id" },
+        "split": { "$ref": "#/$defs/split" }
+      }
+    },
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "type",
+        "status",
+        "opening_balance_cents",
+        "opening_date",
+        "counts_toward_savings"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/account_id" },
+        "name": { "$ref": "#/$defs/text" },
+        "type": { "$ref": "#/$defs/account_type" },
+        "status": { "$ref": "#/$defs/account_status" },
+        "opening_balance_cents": { "$ref": "#/$defs/cents" },
+        "opening_date": { "$ref": "#/$defs/date" },
+        "counts_toward_savings": { "type": "boolean" }
+      }
+    },
+    "category": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "pillar"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/text" },
+        "pillar": { "$ref": "#/$defs/pillar" }
+      }
+    },
+    "budget_period": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "income_expected_cents", "savings_target_cents", "category_limits"],
+      "properties": {
+        "id": { "$ref": "#/$defs/period_id" },
+        "income_expected_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "savings_target_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "category_limits": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/non_negative_cents" }
+        }
+      }
+    },
+    "transaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "account_id",
+        "posted_date",
+        "amount_cents",
+        "description_raw",
+        "kind",
+        "budget_period",
+        "source"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "account_id": { "$ref": "#/$defs/account_id" },
+        "posted_date": { "$ref": "#/$defs/date" },
+        "transaction_date": { "$ref": "#/$defs/date" },
+        "amount_cents": { "$ref": "#/$defs/cents" },
+        "description_raw": { "$ref": "#/$defs/text" },
+        "kind": { "$ref": "#/$defs/transaction_kind" },
+        "category": { "$ref": "#/$defs/id" },
+        "split": { "$ref": "#/$defs/split" },
+        "budget_period": { "$ref": "#/$defs/period_id" },
+        "source": { "enum": ["csv", "manual"] },
+        "flag": { "type": "string" },
+        "tx_type": { "type": "string" },
+        "code": { "type": "string" },
+        "transfer_group_id": { "$ref": "#/$defs/id" },
+        "dedupe_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "dedupe_occurrence": { "type": "integer", "minimum": 1 },
+        "notes": { "type": "string" }
+      },
+      "dependentRequired": {
+        "dedupe_hash": ["dedupe_occurrence"],
+        "dedupe_occurrence": ["dedupe_hash"]
+      },
+      "allOf": [
+        {
+          "$comment": "Only expenses carry a split, and every expense must have one.",
+          "if": { "properties": { "kind": { "const": "expense" } } },
+          "then": { "required": ["split"] },
+          "else": { "not": { "required": ["split"] } }
+        },
+        {
+          "$comment": "Transfers link their outflow and inflow through a transfer group.",
+          "if": { "properties": { "kind": { "const": "transfer" } } },
+          "then": { "required": ["transfer_group_id"] },
+          "else": { "not": { "required": ["transfer_group_id"] } }
+        },
+        {
+          "$comment": "Income, expenses, savings and fees must be categorized.",
+          "if": { "properties": { "kind": { "enum": ["income", "expense", "savings", "fee"] } } },
+          "then": { "required": ["category"] }
+        }
+      ]
+    },
+    "spouse_expense": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "date", "amount_cents", "description", "category", "budget_period"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "date": { "$ref": "#/$defs/date" },
+        "amount_cents": { "type": "integer", "minimum": 1 },
+        "description": { "$ref": "#/$defs/text" },
+        "category": { "$ref": "#/$defs/id" },
+        "budget_period": { "$ref": "#/$defs/period_id" },
+        "notes": { "type": "string" }
+      }
+    },
+    "reconciliation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "period_id",
+        "status",
+        "brought_forward_cents",
+        "user_paid_shared_cents",
+        "spouse_paid_shared_cents",
+        "delta_cents",
+        "settlement_transaction_ids",
+        "settled_cents",
+        "carried_forward_cents"
+      ],
+      "properties": {
+        "period_id": { "$ref": "#/$defs/period_id" },
+        "status": { "enum": ["open", "settled"] },
+        "brought_forward_cents": { "$ref": "#/$defs/cents" },
+        "user_paid_shared_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "spouse_paid_shared_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "delta_cents": { "$ref": "#/$defs/cents" },
+        "settlement_transaction_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/id" }
+        },
+        "settled_cents": { "$ref": "#/$defs/cents" },
+        "carried_forward_cents": { "$ref": "#/$defs/cents" },
+        "finalized_at": { "$ref": "#/$defs/timestamp" }
+      },
+      "allOf": [
+        {
+          "$comment": "A settled reconciliation records when it was finalized.",
+          "if": { "properties": { "status": { "const": "settled" } } },
+          "then": { "required": ["finalized_at"] }
+        }
+      ]
+    },
+    "savings_goal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "target_cents"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/text" },
+        "target_cents": { "type": "integer", "minimum": 1 },
+        "target_date": { "$ref": "#/$defs/date" },
+        "account_id": { "$ref": "#/$defs/account_id" }
+      }
+    },
+    "debt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "type",
+        "opening_balance_cents",
+        "interest_rate_bps",
+        "min_payment_cents"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/text" },
+        "type": { "enum": ["credit_card"] },
+        "opening_balance_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "interest_rate_bps": { "type": "integer", "minimum": 0 },
+        "min_payment_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "account_id": { "$ref": "#/$defs/account_id" }
+      }
+    },
+    "external_holding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "provider", "valuations"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/text" },
+        "provider": { "$ref": "#/$defs/text" },
+        "locked_until": { "$ref": "#/$defs/date" },
+        "valuations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["date", "value_cents"],
+            "properties": {
+              "date": { "$ref": "#/$defs/date" },
+              "value_cents": { "$ref": "#/$defs/non_negative_cents" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

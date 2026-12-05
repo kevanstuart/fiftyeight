@@ -3,9 +3,9 @@
 
 ## System Architecture & Constraints
 - **Runtime & Stack:** Node.js (latest LTS), TypeScript (`strict: true`).
-- **Dependencies:** Use Node built-ins (`node:fs/promises`, `node:path`, `node:crypto`, `node:test`, `node:assert/strict`) and native runtime APIs first. Add zero third-party runtime dependencies unless strictly justified.
-- **Data Storage:** Local JSON ledger (`budget-ledger.json`) validated against `schemas/budget-ledger.schema.json`.
-- **Currency & Context:** South African Rand (`ZAR` / `R`). Support South African financial concepts (TFSA annual cap, SARS tax year Mar–Feb alongside calendar year, SA public holidays).
+- **Dependencies:** Use Node built-ins (`node:fs/promises`, `node:path`, `node:crypto`, `node:test`, `node:assert/strict`) and native runtime APIs first. Add zero third-party runtime dependencies unless strictly justified. Dev dependencies are `typescript`, `@types/node` and `ajv`; Ajv is used only in tests to cross-check the built-in validator and must never be imported from `src/`.
+- **Data Storage:** Local JSON ledger (`budget-ledger.json`, gitignored) validated against `schemas/budget-ledger.schema.json` by the built-in `src/schema-validator.ts`, which supports only the keywords the schema uses and refuses to compile anything else. Extend the validator (and its Ajv cross-check tests) before using a new keyword. Cross-record rules (unique ids, references, transfer pairing, dedupe uniqueness) live in `checkLedgerRules` in `src/ledger.ts`. Keep `src/types.ts` in sync with the schema.
+- **Currency & Context:** South African Rand (`ZAR` / `R`), stored as integer cents. Support South African financial concepts (SARS tax year Mar–Feb alongside calendar year, SA public holidays).
 
 ## Financial & Pay-Cycle Rules
 1. **Forward-Looking Pay Cycles (Preceding Business Day Rule):**
@@ -15,10 +15,12 @@
    - User share is 58%; spouse share is 42%.
    - Log 100% of upfront payments made by the user in the personal ledger.
    - Incoming spouse settlement payments (e.g., `JANELLE BOLTON`) are recorded as reconciliation settlements, not personal income.
-   - Monthly settlement computes: `Delta = User_Upfront_Total - (Total_Shared_Pool * 0.58)`.
+   - Shared costs paid upfront by the spouse are split 50/50. They are not in the user's bank statements, so they are entered by hand as `spouse_expenses`; the user's 50% counts as the user's spending in budget reports.
+   - Monthly settlement computes what the spouse owes the user: `Delta = (User_Paid_Shared * 0.42) - (Spouse_Paid_Shared * 0.50) + Brought_Forward`. A negative delta means the user owes the spouse. Shares are stored in `settings.reconciliation` as basis points.
+   - Finalizing a period stores a reconciliation snapshot (`status: settled`); any unpaid balance is stored as `carried_forward_cents` and opens the next period as `brought_forward_cents`.
    - Solo items (fibre, streaming, parents' satellite TV, petrol, parking, bank fees) stay 100% on the user side outside the 58/42 pool.
 3. **Savings vs. Expenses vs. Transfers:**
-   - Classify retirement contributions (e.g., `OLDMUTCOL` at R5,500/month) under `savings` rather than consumption expenses.
+   - Classify retirement contributions (e.g., `OLDMUTCOL` at R5,500/month) under `savings` rather than consumption expenses. The retirement fund itself is tracked as an `external_holdings` entry with quarterly valuations; it is locked until age 65 and never counts as liquid.
    - Classify internal account sweeps (`IB TRANSFER TO` / `IB TRANSFER FROM`) as `transfer` rather than `expense` or `income`.
 4. **Core Pillars:** Income, fixed obligations, variable daily pool, savings/sinking funds, debt tracking, and annual trends.
 
@@ -32,7 +34,7 @@
 - Support Standard Bank 8-column exports where `col[0] === "HIST"` marks transaction rows (ignoring `BRANCH`, `ACC-NO`, `OPEN`, and `CLOSE` metadata rows), while retaining header-based column lookup as a fallback for other exports.
 - Map `HIST` columns: `date` (`YYYYMMDD`), `flag` (`##` for bank fees), `amount` (signed ZAR decimal), `txType`, `description`, and `code`.
 - Normalize dates to `YYYY-MM-DD`, parse amounts into integer cents, and strip embedded timestamps/account masks when matching categorization rules.
-- Because this export format has no running balance column, use a deterministic hash of `date + flag + amountCents + txType + normalizedDescription + code` and prompt for confirmation on same-day identical transactions (such as two R200 karate fees) rather than silently dropping them.
+- Because this export format has no running balance column, use a deterministic SHA-256 hash of `date + flag + amountCents + txType + description + code`, where the description is only whitespace-normalized (embedded dates are kept, so transactions initiated on different days but posted together stay distinct). Store it as `dedupe_hash` with a `dedupe_occurrence` counter, and prompt for confirmation on any remaining identical transactions rather than silently dropping them. When the description contains the actual transaction date, store it as `transaction_date` alongside `posted_date`.
 
 ## Implementation Plan (Phased)
 1. **Phase 1 — Scaffold, Schema & Ledger:** Set up `package.json` (`fiftyeight` bin), `tsconfig.json`, `schemas/budget-ledger.schema.json`, `src/types.ts`, atomic JSON persistence (`src/ledger.ts`), and unit tests.
@@ -43,5 +45,6 @@
 
 ## Commands
 - `npm run build` - Compile TypeScript to `dist/`
-- `npm test` - Run tests via `node --test`
+- `npm run typecheck` - Type-check `src/` and `test/` without emitting
+- `npm test` - Run tests via `node --test` directly on the `.ts` files (Node's built-in type stripping; import local files with `.ts` extensions)
 - `npm start` - Run the `fiftyeight` CLI entrypoint
