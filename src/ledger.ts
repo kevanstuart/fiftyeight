@@ -222,6 +222,31 @@ export function checkLedgerRules(ledger: Ledger): ValidationIssue[] {
   ledger.settings.categorization_rules.forEach((rule, i) => {
     checkCategory(`/settings/categorization_rules/${i}/category`, rule.category);
   });
+
+  const schedules = ledger.settings.pay_schedules.map((schedule, index) => ({ schedule, index }));
+  for (const { schedule, index } of schedules) {
+    if (schedule.effective_until !== undefined && schedule.effective_until < schedule.effective_from) {
+      fail(`/settings/pay_schedules/${index}/effective_until`, "must not be before effective_from");
+    }
+  }
+  schedules.sort((a, b) => a.schedule.effective_from.localeCompare(b.schedule.effective_from));
+  for (let i = 1; i < schedules.length; i++) {
+    const previous = schedules[i - 1]!;
+    const current = schedules[i]!;
+    const previousEnd = previous.schedule.effective_until;
+    if (previousEnd === undefined || previousEnd >= current.schedule.effective_from) {
+      fail(
+        `/settings/pay_schedules/${current.index}/effective_from`,
+        `overlaps pay schedule "${previous.schedule.source}" (each date must belong to one schedule)`,
+      );
+    }
+  }
+
+  const holidays = new Set<string>();
+  (ledger.settings.extra_public_holidays ?? []).forEach((holiday, i) => {
+    if (holidays.has(holiday)) fail(`/settings/extra_public_holidays/${i}`, `duplicate holiday ${holiday}`);
+    holidays.add(holiday);
+  });
   ledger.budget_periods.forEach((period, i) => {
     for (const category of Object.keys(period.category_limits)) {
       checkCategory(`/budget_periods/${i}/category_limits/${category}`, category);

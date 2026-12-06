@@ -82,6 +82,11 @@
         "categorization_rules": {
           "type": "array",
           "items": { "$ref": "#/$defs/categorization_rule" }
+        },
+        "extra_public_holidays": {
+          "$comment": "One-off declared public holidays (e.g. election days), added to the built-in South African calendar.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/date" }
         }
       }
     },

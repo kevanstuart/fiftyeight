@@ -62,6 +62,8 @@ export interface Settings {
   reconciliation: ReconciliationSettings;
   pay_schedules: PaySchedule[];
   categorization_rules: CategorizationRule[];
+  /** One-off declared public holidays, added to the built-in South African calendar. */
+  extra_public_holidays?: IsoDate[];
 }
 
 export interface ReconciliationSettings {
@@ -73,7 +75,7 @@ export interface ReconciliationSettings {
 
 export interface PaySchedule {
   source: string;
-  /** Target day of month; Phase 2 rolls it back to the preceding business day. */
+  /** Target day of month (31 = last day); rolled back to the preceding business day. */
   payday_day: number;
   effective_from: IsoDate;
   effective_until?: IsoDate;

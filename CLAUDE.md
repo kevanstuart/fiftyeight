@@ -9,8 +9,10 @@
 
 ## Financial & Pay-Cycle Rules
 1. **Forward-Looking Pay Cycles (Preceding Business Day Rule):**
-   - Payday targets day `x` of the month. If day `x` falls on a weekend or South African public holiday, the effective payday moves back to the preceding business day.
-   - Salary arriving on or after the effective payday funds the next calendar `budget_period` (`YYYY-MM`). Support transitions from prior pay structures (e.g., Deel Inc payouts through Nov 2026 moving to a single monthly salary starting 25 Dec 2026 funding `2027-01`).
+   - Payday targets day `x` of the month; a day past the month's end is capped to its last day (so `31` means "last day of the month"). If that day falls on a weekend or South African public holiday, the effective payday moves back to the preceding business day.
+   - Public holidays come from the built-in calendar in `src/holidays.ts` (fixed dates, Easter-based Good Friday and Family Day, and Sunday holidays observed on the Monday), plus one-off declared holidays in `settings.extra_public_holidays`.
+   - A date belongs to the month after the most recent effective payday on or before it: money arriving on or after payday funds the next `budget_period` (`YYYY-MM`), and spending from payday onwards counts against that period. Resolve transactions by `transaction_date` when known, otherwise `posted_date`; a `budget_period` set by hand overrides the resolver.
+   - Pay structure changes are separate, non-overlapping entries in `settings.pay_schedules`. Deel Inc payouts (15th and last day) are modelled as `payday_day: 31` through 30 Nov 2026; the monthly salary on the 25th starts 1 Dec 2026. Because 25 Dec 2026 is a public holiday, the first salary's effective payday is Thursday 24 Dec 2026, which funds `2027-01`.
 2. **58/42 Reconciliation Model:**
    - User share is 58%; spouse share is 42%.
    - Log 100% of upfront payments made by the user in the personal ledger.
