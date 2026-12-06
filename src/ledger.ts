@@ -57,7 +57,7 @@ const DEFAULT_ACCOUNTS: readonly Omit<Account, "opening_balance_cents" | "openin
   { id: "credit_card", name: "Credit card", type: "credit_card", status: "active", counts_toward_savings: false },
   { id: "virtual_card", name: "Virtual card", type: "credit_card", status: "dormant", counts_toward_savings: false },
   { id: "notice_education", name: "Notice deposit (education)", type: "notice_deposit", status: "active", counts_toward_savings: true },
-  { id: "mm_vacation", name: "Money market (vacation)", type: "money_market", status: "active", counts_toward_savings: true },
+  { id: "mm_home", name: "Money market (home improvement)", type: "money_market", status: "active", counts_toward_savings: true },
   { id: "mm_general", name: "Money market (general)", type: "money_market", status: "active", counts_toward_savings: true },
 ];
 
@@ -203,6 +203,14 @@ export function checkLedgerRules(ledger: Ledger): ValidationIssue[] {
   };
 
   const accountIds = checkUnique(ledger.accounts, "accounts", "id");
+  const suffixes = new Set<string>();
+  ledger.accounts.forEach((account, i) => {
+    if (account.number_suffix === undefined) return;
+    if (suffixes.has(account.number_suffix)) {
+      fail(`/accounts/${i}/number_suffix`, `duplicate number suffix "${account.number_suffix}"`);
+    }
+    suffixes.add(account.number_suffix);
+  });
   const categoryIds = checkUnique(ledger.categories, "categories", "id");
   checkUnique(ledger.budget_periods, "budget_periods", "id");
   checkUnique(ledger.transactions, "transactions", "id");
@@ -221,6 +229,7 @@ export function checkLedgerRules(ledger: Ledger): ValidationIssue[] {
 
   ledger.settings.categorization_rules.forEach((rule, i) => {
     checkCategory(`/settings/categorization_rules/${i}/category`, rule.category);
+    checkAccount(`/settings/categorization_rules/${i}/counterparty_account_id`, rule.counterparty_account_id);
   });
 
   const schedules = ledger.settings.pay_schedules.map((schedule, index) => ({ schedule, index }));
@@ -261,6 +270,10 @@ export function checkLedgerRules(ledger: Ledger): ValidationIssue[] {
   ledger.transactions.forEach((transaction, i) => {
     checkAccount(`/transactions/${i}/account_id`, transaction.account_id);
     checkCategory(`/transactions/${i}/category`, transaction.category);
+    checkAccount(`/transactions/${i}/counterparty_account_id`, transaction.counterparty_account_id);
+    if (transaction.counterparty_account_id === transaction.account_id) {
+      fail(`/transactions/${i}/counterparty_account_id`, "must differ from the transaction's own account");
+    }
 
     if (transaction.transfer_group_id !== undefined) {
       const members = transfers.get(transaction.transfer_group_id) ?? [];
@@ -279,9 +292,11 @@ export function checkLedgerRules(ledger: Ledger): ValidationIssue[] {
 
   for (const [groupId, members] of transfers) {
     const at = `/transactions/${members[0]}/transfer_group_id`;
+    // A single leg is allowed: the other account's statement may not be imported yet.
+    if (members.length === 1) continue;
     const [first, second] = members.map((i) => ledger.transactions[i]);
     if (members.length !== 2 || first === undefined || second === undefined) {
-      fail(at, `transfer group "${groupId}" must have exactly 2 transactions, found ${members.length}`);
+      fail(at, `transfer group "${groupId}" must have 1 or 2 transactions, found ${members.length}`);
       continue;
     }
     if (first.account_id === second.account_id) {
@@ -292,6 +307,16 @@ export function checkLedgerRules(ledger: Ledger): ValidationIssue[] {
     } else if (first.amount_cents + second.amount_cents !== 0) {
       fail(at, `transfer group "${groupId}" outflow and inflow must be equal in size`);
     }
+    members.forEach((index, leg) => {
+      const self = leg === 0 ? first : second;
+      const other = leg === 0 ? second : first;
+      if (self.counterparty_account_id !== undefined && self.counterparty_account_id !== other.account_id) {
+        fail(
+          `/transactions/${index}/counterparty_account_id`,
+          `names "${self.counterparty_account_id}" but the paired leg is in "${other.account_id}"`,
+        );
+      }
+    });
   }
 
   const transactionsById = new Map(ledger.transactions.map((transaction) => [transaction.id, transaction]));
