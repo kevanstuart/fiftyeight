@@ -10,7 +10,7 @@ export const ACCOUNT_IDS = [
   "credit_card",
   "virtual_card",
   "notice_education",
-  "mm_vacation",
+  "mm_home",
   "mm_general",
 ] as const;
 export const ACCOUNT_TYPES = ["cheque", "credit_card", "notice_deposit", "money_market"] as const;
@@ -21,6 +21,7 @@ export const SPLITS = ["solo", "shared"] as const;
 export const TRANSACTION_SOURCES = ["csv", "manual"] as const;
 export const RECONCILIATION_STATUSES = ["open", "settled"] as const;
 export const DEBT_TYPES = ["credit_card"] as const;
+export const DIRECTIONS = ["in", "out"] as const;
 
 export type AccountId = (typeof ACCOUNT_IDS)[number];
 export type AccountType = (typeof ACCOUNT_TYPES)[number];
@@ -31,6 +32,8 @@ export type Split = (typeof SPLITS)[number];
 export type TransactionSource = (typeof TRANSACTION_SOURCES)[number];
 export type ReconciliationStatus = (typeof RECONCILIATION_STATUSES)[number];
 export type DebtType = (typeof DEBT_TYPES)[number];
+/** `in` matches positive amounts, `out` negative ones. */
+export type Direction = (typeof DIRECTIONS)[number];
 
 /** Integer ZAR cents. */
 export type Cents = number;
@@ -82,10 +85,17 @@ export interface PaySchedule {
 }
 
 export interface CategorizationRule {
+  /** Text that must appear in the cleaned `type + description`, ignoring case. */
   match: string;
   kind: TransactionKind;
+  /** Required for income, expense, savings and fee. */
   category?: string;
+  /** Required for expenses, and only allowed on them. */
   split?: Split;
+  /** Restricts the rule to money in or money out. */
+  direction?: Direction;
+  /** Transfers only: the other account, when the statement doesn't show its mask. */
+  counterparty_account_id?: AccountId;
 }
 
 export interface Account {
@@ -97,6 +107,8 @@ export interface Account {
   opening_date: IsoDate;
   /** Inflows count toward a period's savings target (notice deposit and money market accounts). */
   counts_toward_savings: boolean;
+  /** Last 4 digits of the account number, matching statement masks such as `*****2222`. */
+  number_suffix?: string;
 }
 
 export interface Category {
@@ -135,6 +147,8 @@ export interface Transaction {
   code?: string;
   /** Required for transfers, and only allowed on them. */
   transfer_group_id?: string;
+  /** Transfers only: the account on the other side, when known. */
+  counterparty_account_id?: AccountId;
   /** SHA-256 hex digest; always paired with `dedupe_occurrence`. */
   dedupe_hash?: string;
   dedupe_occurrence?: number;

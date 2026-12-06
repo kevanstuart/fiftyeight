@@ -52,7 +52,7 @@
       "pattern": "^\\d{4}-(0[1-9]|1[0-2])$"
     },
     "account_id": {
-      "enum": ["cheque", "credit_card", "virtual_card", "notice_education", "mm_vacation", "mm_general"]
+      "enum": ["cheque", "credit_card", "virtual_card", "notice_education", "mm_home", "mm_general"]
     },
     "account_type": {
       "enum": ["cheque", "credit_card", "notice_deposit", "money_market"]
@@ -109,8 +109,28 @@
         "match": { "$ref": "#/$defs/text" },
         "kind": { "$ref": "#/$defs/transaction_kind" },
         "category": { "$ref": "#/$defs/id" },
-        "split": { "$ref": "#/$defs/split" }
-      }
+        "split": { "$ref": "#/$defs/split" },
+        "direction": {
+          "$comment": "Match only money in (positive amounts) or out (negative amounts).",
+          "enum": ["in", "out"]
+        },
+        "counterparty_account_id": { "$ref": "#/$defs/account_id" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "expense" } } },
+          "then": { "required": ["split"] },
+          "else": { "not": { "required": ["split"] } }
+        },
+        {
+          "if": { "properties": { "kind": { "enum": ["income", "expense", "savings", "fee"] } } },
+          "then": { "required": ["category"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "transfer" } } },
+          "else": { "not": { "required": ["counterparty_account_id"] } }
+        }
+      ]
     },
     "account": {
       "type": "object",
@@ -131,7 +151,12 @@
         "status": { "$ref": "#/$defs/account_status" },
         "opening_balance_cents": { "$ref": "#/$defs/cents" },
         "opening_date": { "$ref": "#/$defs/date" },
-        "counts_toward_savings": { "type": "boolean" }
+        "counts_toward_savings": { "type": "boolean" },
+        "number_suffix": {
+          "$comment": "Last 4 digits of the account number, as shown in statement masks (e.g. *****2222).",
+          "type": "string",
+          "pattern": "^\\d{4}$"
+        }
       }
     },
     "category": {
@@ -187,6 +212,7 @@
         "tx_type": { "type": "string" },
         "code": { "type": "string" },
         "transfer_group_id": { "$ref": "#/$defs/id" },
+        "counterparty_account_id": { "$ref": "#/$defs/account_id" },
         "dedupe_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "dedupe_occurrence": { "type": "integer", "minimum": 1 },
         "notes": { "type": "string" }
@@ -207,6 +233,11 @@
           "if": { "properties": { "kind": { "const": "transfer" } } },
           "then": { "required": ["transfer_group_id"] },
           "else": { "not": { "required": ["transfer_group_id"] } }
+        },
+        {
+          "$comment": "Only transfers name the account on the other side.",
+          "if": { "properties": { "kind": { "const": "transfer" } } },
+          "else": { "not": { "required": ["counterparty_account_id"] } }
         },
         {
           "$comment": "Income, expenses, savings and fees must be categorized.",

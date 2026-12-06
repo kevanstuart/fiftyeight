@@ -3,3 +3,4 @@ dist/
 budget-ledger.json
 *.tmp
 private/
+.DS_Store

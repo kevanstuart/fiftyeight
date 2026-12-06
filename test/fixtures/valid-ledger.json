@@ -8,17 +8,17 @@
       { "source": "Monthly salary", "payday_day": 25, "effective_from": "2026-12-01" }
     ],
     "categorization_rules": [
-      { "match": "TEST RETIREMENT CO", "kind": "savings", "category": "retirement" },
+      { "match": "TEST RETIREMENT CO", "kind": "savings", "category": "retirement", "direction": "out" },
       { "match": "FRESH MART", "kind": "expense", "category": "groceries", "split": "shared" }
     ],
     "extra_public_holidays": ["2026-11-04"]
   },
   "accounts": [
-    { "id": "cheque", "name": "Cheque account", "type": "cheque", "status": "active", "opening_balance_cents": 1250000, "opening_date": "2026-11-01", "counts_toward_savings": false },
+    { "id": "cheque", "name": "Cheque account", "type": "cheque", "status": "active", "opening_balance_cents": 1250000, "opening_date": "2026-11-01", "counts_toward_savings": false, "number_suffix": "1111" },
     { "id": "credit_card", "name": "Credit card", "type": "credit_card", "status": "active", "opening_balance_cents": -320000, "opening_date": "2026-11-01", "counts_toward_savings": false },
     { "id": "virtual_card", "name": "Virtual card", "type": "credit_card", "status": "dormant", "opening_balance_cents": 0, "opening_date": "2026-11-01", "counts_toward_savings": false },
     { "id": "notice_education", "name": "Notice deposit (education)", "type": "notice_deposit", "status": "active", "opening_balance_cents": 5000000, "opening_date": "2026-11-01", "counts_toward_savings": true },
-    { "id": "mm_vacation", "name": "Money market (vacation)", "type": "money_market", "status": "active", "opening_balance_cents": 800000, "opening_date": "2026-11-01", "counts_toward_savings": true },
+    { "id": "mm_home", "name": "Money market (home improvement)", "type": "money_market", "status": "active", "opening_balance_cents": 800000, "opening_date": "2026-11-01", "counts_toward_savings": true },
     { "id": "mm_general", "name": "Money market (general)", "type": "money_market", "status": "active", "opening_balance_cents": 2000000, "opening_date": "2026-11-01", "counts_toward_savings": true }
   ],
   "categories": [
@@ -38,7 +38,7 @@
     { "id": "t3", "account_id": "credit_card", "posted_date": "2026-12-03", "amount_cents": -19900, "description_raw": "STREAMING CO", "kind": "expense", "category": "solo_fixed", "split": "solo", "budget_period": "2026-12", "source": "manual" },
     { "id": "t4", "account_id": "cheque", "posted_date": "2026-12-01", "amount_cents": -7500, "description_raw": "MONTHLY ACCOUNT FEE", "kind": "fee", "category": "bank_fees", "budget_period": "2026-12", "source": "csv", "flag": "##", "dedupe_hash": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "dedupe_occurrence": 1 },
     { "id": "t5", "account_id": "cheque", "posted_date": "2026-12-01", "amount_cents": -550000, "description_raw": "TEST RETIREMENT CO", "kind": "savings", "category": "retirement", "budget_period": "2026-12", "source": "manual" },
-    { "id": "t6", "account_id": "cheque", "posted_date": "2026-12-05", "amount_cents": -500000, "description_raw": "IB TRANSFER TO MM GENERAL", "kind": "transfer", "transfer_group_id": "g1", "budget_period": "2026-12", "source": "manual" },
+    { "id": "t6", "account_id": "cheque", "posted_date": "2026-12-05", "amount_cents": -500000, "description_raw": "IB TRANSFER TO MM GENERAL", "kind": "transfer", "transfer_group_id": "g1", "counterparty_account_id": "mm_general", "budget_period": "2026-12", "source": "manual" },
     { "id": "t7", "account_id": "mm_general", "posted_date": "2026-12-05", "amount_cents": 500000, "description_raw": "IB TRANSFER FROM CHEQUE", "kind": "transfer", "transfer_group_id": "g1", "budget_period": "2026-12", "source": "manual" },
     { "id": "t8", "account_id": "cheque", "posted_date": "2026-12-28", "amount_cents": 100000, "description_raw": "SPOUSE SETTLEMENT", "kind": "settlement", "budget_period": "2026-12", "source": "manual" }
   ],

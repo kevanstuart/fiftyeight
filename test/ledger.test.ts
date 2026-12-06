@@ -29,7 +29,7 @@ describe("createLedger", () => {
         ["credit_card", "active", false],
         ["virtual_card", "dormant", false],
         ["notice_education", "active", true],
-        ["mm_vacation", "active", true],
+        ["mm_home", "active", true],
         ["mm_general", "active", true],
       ],
     );

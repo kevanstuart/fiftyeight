@@ -102,6 +102,26 @@ export const SCHEMA_RULE_CASES: BrokenLedgerCase[] = [
     expectedPath: "/reconciliations/0",
   },
   {
+    name: "counterparty on a non-transfer",
+    breakLedger: (l) => (l.transactions[0].counterparty_account_id = "mm_general"),
+    expectedPath: "/transactions/0",
+  },
+  {
+    name: "malformed account number suffix",
+    breakLedger: (l) => (l.accounts[0].number_suffix = "45"),
+    expectedPath: "/accounts/0/number_suffix",
+  },
+  {
+    name: "expense rule without a split",
+    breakLedger: (l) => delete l.settings.categorization_rules[1].split,
+    expectedPath: "/settings/categorization_rules/1",
+  },
+  {
+    name: "rule with an unknown direction",
+    breakLedger: (l) => (l.settings.categorization_rules[0].direction = "sideways"),
+    expectedPath: "/settings/categorization_rules/0/direction",
+  },
+  {
     name: "malformed extra public holiday",
     breakLedger: (l) => (l.settings.extra_public_holidays = ["2026-11-31"]),
     expectedPath: "/settings/extra_public_holidays/0",
@@ -163,15 +183,38 @@ export const LEDGER_RULE_CASES: BrokenLedgerCase[] = [
   {
     name: "unregistered account",
     breakLedger: (l) => {
-      l.accounts = l.accounts.filter((account: Json) => account.id !== "mm_vacation");
-      l.savings_goals[0].account_id = "mm_vacation";
+      l.accounts = l.accounts.filter((account: Json) => account.id !== "mm_home");
+      l.savings_goals[0].account_id = "mm_home";
     },
     expectedPath: "/savings_goals/0/account_id",
   },
   {
-    name: "one-sided transfer",
-    breakLedger: (l) => l.transactions.splice(6, 1),
+    name: "transfer group with three legs",
+    breakLedger: (l) => l.transactions.push({ ...structuredClone(l.transactions[6]), id: "t9", account_id: "mm_home" }),
     expectedPath: "/transactions/5/transfer_group_id",
+  },
+  {
+    name: "duplicate account number suffix",
+    breakLedger: (l) => (l.accounts[1].number_suffix = l.accounts[0].number_suffix),
+    expectedPath: "/accounts/1/number_suffix",
+  },
+  {
+    name: "counterparty that is the transaction's own account",
+    breakLedger: (l) => (l.transactions[5].counterparty_account_id = "cheque"),
+    expectedPath: "/transactions/5/counterparty_account_id",
+  },
+  {
+    name: "counterparty that disagrees with the paired leg",
+    breakLedger: (l) => (l.transactions[5].counterparty_account_id = "mm_home"),
+    expectedPath: "/transactions/5/counterparty_account_id",
+  },
+  {
+    name: "rule counterparty that is not registered",
+    breakLedger: (l) => {
+      l.accounts = l.accounts.filter((account: Json) => account.id !== "virtual_card");
+      l.settings.categorization_rules.push({ match: "VIRTUAL CARD", kind: "transfer", counterparty_account_id: "virtual_card" });
+    },
+    expectedPath: "/settings/categorization_rules/2/counterparty_account_id",
   },
   {
     name: "transfer legs of different sizes",
