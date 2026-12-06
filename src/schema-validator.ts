@@ -6,6 +6,8 @@
  * the schema cannot quietly gain a rule this validator would ignore.
  */
 
+import { isIsoDate } from "./dates.ts";
+
 export interface ValidationIssue {
   /** JSON Pointer to the offending value, e.g. `/transactions/3/amount_cents`. Empty for the root. */
   path: string;
@@ -298,15 +300,6 @@ function hasType(data: unknown, type: JsonType): boolean {
     case "null":
       return data === null;
   }
-}
-
-/** True for `YYYY-MM-DD` strings naming a real calendar day. */
-export function isIsoDate(value: string): boolean {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (match === null) return false;
-  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
 function jsonEqual(a: unknown, b: unknown): boolean {

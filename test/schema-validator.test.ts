@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
 import { createLedger, SCHEMA_URL } from "../src/ledger.ts";
-import { compileSchema, isIsoDate, UnsupportedSchemaError } from "../src/schema-validator.ts";
+import { isIsoDate } from "../src/dates.ts";
+import { compileSchema, UnsupportedSchemaError } from "../src/schema-validator.ts";
 import * as types from "../src/types.ts";
 import { LEDGER_RULE_CASES, loadFixture, SCHEMA_RULE_CASES } from "./helpers.ts";
 

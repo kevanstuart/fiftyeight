@@ -102,6 +102,11 @@ export const SCHEMA_RULE_CASES: BrokenLedgerCase[] = [
     expectedPath: "/reconciliations/0",
   },
   {
+    name: "malformed extra public holiday",
+    breakLedger: (l) => (l.settings.extra_public_holidays = ["2026-11-31"]),
+    expectedPath: "/settings/extra_public_holidays/0",
+  },
+  {
     name: "missing top-level collection",
     breakLedger: (l) => delete l.external_holdings,
     expectedPath: "",
@@ -119,6 +124,26 @@ export const LEDGER_RULE_CASES: BrokenLedgerCase[] = [
     name: "duplicate reconciliation period",
     breakLedger: (l) => l.reconciliations.push(structuredClone(l.reconciliations[0])),
     expectedPath: "/reconciliations/1/period_id",
+  },
+  {
+    name: "pay schedule ending before it starts",
+    breakLedger: (l) => (l.settings.pay_schedules[0].effective_until = "2024-12-31"),
+    expectedPath: "/settings/pay_schedules/0/effective_until",
+  },
+  {
+    name: "overlapping pay schedules",
+    breakLedger: (l) => (l.settings.pay_schedules[0].effective_until = "2026-12-01"),
+    expectedPath: "/settings/pay_schedules/1/effective_from",
+  },
+  {
+    name: "open-ended pay schedule followed by another",
+    breakLedger: (l) => delete l.settings.pay_schedules[0].effective_until,
+    expectedPath: "/settings/pay_schedules/1/effective_from",
+  },
+  {
+    name: "duplicate extra public holiday",
+    breakLedger: (l) => l.settings.extra_public_holidays.push("2026-11-04"),
+    expectedPath: "/settings/extra_public_holidays/1",
   },
   {
     name: "unknown transaction category",
