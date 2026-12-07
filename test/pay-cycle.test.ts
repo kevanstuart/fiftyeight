@@ -4,6 +4,8 @@ import { addDays, daysInMonth, toIsoDate } from "../src/dates.ts";
 import { getSouthAfricanPublicHolidays, isBusinessDay } from "../src/holidays.ts";
 import {
   getEffectivePayday,
+  getPeriodBounds,
+  PeriodBoundsError,
   PayScheduleGapError,
   resolveBudgetPeriod,
   resolveTransactionPeriod,
@@ -206,5 +208,41 @@ describe("resolveTransactionPeriod", () => {
       extra_public_holidays: ["2026-11-25"],
     };
     assert.equal(resolveTransactionPeriod({ posted_date: "2026-11-24" }, withHoliday), "2026-12");
+  });
+});
+
+describe("getPeriodBounds", () => {
+  const settings = { pay_schedules: SCHEDULES };
+
+  it("runs from the funding payday to the day before the next one", () => {
+    assert.deepEqual(getPeriodBounds("2026-11", settings), { start: "2026-10-30", end: "2026-11-29" });
+    assert.deepEqual(getPeriodBounds("2026-12", settings), { start: "2026-11-30", end: "2026-12-23" });
+    assert.deepEqual(getPeriodBounds("2027-01", settings), { start: "2026-12-24", end: "2027-01-24" });
+  });
+
+  it("agrees with resolveBudgetPeriod on every day", () => {
+    for (const period of ["2025-03", "2025-12", "2026-06", "2026-11", "2026-12", "2027-01", "2027-04", "2028-01"]) {
+      const { start, end } = getPeriodBounds(period, settings);
+      assert.notEqual(resolveBudgetPeriod(addDays(start, -1), SCHEDULES), period, `day before ${period}`);
+      assert.notEqual(resolveBudgetPeriod(addDays(end, 1), SCHEDULES), period, `day after ${period}`);
+      for (let date = start; date <= end; date = addDays(date, 1)) {
+        assert.equal(resolveBudgetPeriod(date, SCHEDULES), period, date);
+      }
+    }
+  });
+
+  it("applies the ledger's extra public holidays", () => {
+    const withHoliday = { ...settings, extra_public_holidays: ["2027-01-25"] };
+    assert.deepEqual(getPeriodBounds("2027-01", withHoliday), { start: "2026-12-24", end: "2027-01-21" });
+  });
+
+  it("throws PeriodBoundsError when no payday funds or ends the period", () => {
+    assert.throws(() => getPeriodBounds("2025-01", settings), PeriodBoundsError);
+    const ended = { pay_schedules: [{ source: "Old job", payday_day: 25, effective_from: "2026-01-01", effective_until: "2026-06-30" }] };
+    assert.throws(() => getPeriodBounds("2026-07", ended), /No pay schedule has a payday in 2026-07/);
+  });
+
+  it("rejects a malformed period", () => {
+    assert.throws(() => getPeriodBounds("2027-13", settings), RangeError);
   });
 });
