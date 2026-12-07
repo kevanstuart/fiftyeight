@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
-import type { Ledger } from "../src/types.ts";
+import { createLedger } from "../src/ledger.ts";
+import type { Ledger, PaySchedule, Transaction } from "../src/types.ts";
 
 const FIXTURE_URL = new URL("./fixtures/valid-ledger.json", import.meta.url);
 
@@ -247,3 +248,135 @@ export const LEDGER_RULE_CASES: BrokenLedgerCase[] = [
     expectedPath: "/reconciliations/0/settlement_transaction_ids/0",
   },
 ];
+
+/** Contractor payouts treated as paid on the last day, then a salary on the 25th. */
+export const ENGINE_SCHEDULES: PaySchedule[] = [
+  { source: "Contractor payouts", payday_day: 31, effective_from: "2025-01-01", effective_until: "2026-11-30" },
+  { source: "Monthly salary", payday_day: 25, effective_from: "2026-12-01" },
+];
+
+type TransactionFields = Omit<Partial<Transaction>, "id"> & Pick<Transaction, "amount_cents" | "kind">;
+
+/** A manual transaction in period 2027-01 unless told otherwise. */
+export function makeTransaction(id: string, fields: TransactionFields): Transaction {
+  return {
+    id,
+    account_id: "cheque",
+    posted_date: "2027-01-05",
+    description_raw: id.toUpperCase(),
+    budget_period: "2027-01",
+    source: "manual",
+    ...fields,
+  };
+}
+
+/**
+ * Made-up ledger for the engine tests. Period 2027-01 runs from 24 Dec 2026
+ * (the salary payday, rolled back from Christmas) to 24 Jan 2027.
+ */
+export function engineLedger(): Ledger {
+  const ledger = createLedger({ openingDate: "2026-11-01" });
+  ledger.settings.pay_schedules = structuredClone(ENGINE_SCHEDULES);
+  ledger.categories.push({ id: "pharmacy", name: "Pharmacy", pillar: "variable" });
+  for (const account of ledger.accounts) {
+    if (account.id === "cheque") account.opening_balance_cents = 1_000_000;
+    if (account.id === "credit_card") account.opening_balance_cents = -320_000;
+    if (account.id === "notice_education") account.opening_balance_cents = 5_000_000;
+    if (account.id === "mm_home") account.opening_balance_cents = 800_000;
+    if (account.id === "mm_general") account.opening_balance_cents = 2_000_000;
+  }
+  ledger.budget_periods.push({
+    id: "2027-01",
+    income_expected_cents: 6_000_000,
+    savings_target_cents: 1_000_000,
+    category_limits: { groceries: 300_000, petrol: 100_000, parking: 20_000, solo_fixed: 50_000 },
+  });
+  ledger.transactions.push(
+    makeTransaction("salary", { posted_date: "2026-12-24", amount_cents: 6_000_000, kind: "income", category: "salary" }),
+    makeTransaction("groceries", {
+      account_id: "credit_card",
+      amount_cents: -200_000,
+      kind: "expense",
+      category: "groceries",
+      split: "shared",
+    }),
+    makeTransaction("groceries-refund", {
+      account_id: "credit_card",
+      posted_date: "2027-01-06",
+      amount_cents: 20_000,
+      kind: "expense",
+      category: "groceries",
+      split: "shared",
+    }),
+    makeTransaction("petrol", { amount_cents: -80_000, kind: "expense", category: "petrol", split: "solo" }),
+    makeTransaction("streaming", {
+      account_id: "credit_card",
+      amount_cents: -30_000,
+      kind: "expense",
+      category: "solo_fixed",
+      split: "solo",
+    }),
+    makeTransaction("levy", { amount_cents: -100_000, kind: "expense", category: "shared_fixed", split: "shared" }),
+    makeTransaction("fee", { amount_cents: -7_500, kind: "fee", category: "bank_fees" }),
+    makeTransaction("retirement", { amount_cents: -550_000, kind: "savings", category: "retirement" }),
+    makeTransaction("sweep", {
+      amount_cents: -500_000,
+      kind: "transfer",
+      transfer_group_id: "g-sweep",
+      counterparty_account_id: "mm_general",
+    }),
+    makeTransaction("card-payment-out", {
+      amount_cents: -300_000,
+      kind: "transfer",
+      transfer_group_id: "g-card",
+      counterparty_account_id: "credit_card",
+    }),
+    makeTransaction("card-payment-in", {
+      account_id: "credit_card",
+      posted_date: "2027-01-06",
+      amount_cents: 300_000,
+      kind: "transfer",
+      transfer_group_id: "g-card",
+      counterparty_account_id: "cheque",
+    }),
+    makeTransaction("home-withdrawal", {
+      amount_cents: 100_000,
+      kind: "transfer",
+      transfer_group_id: "g-home",
+      counterparty_account_id: "mm_home",
+    }),
+    makeTransaction("settlement", { posted_date: "2027-01-20", amount_cents: 50_000, kind: "settlement" }),
+  );
+  ledger.spouse_expenses.push(
+    { id: "sp-pharmacy", date: "2027-01-10", amount_cents: 60_000, description: "Pharmacy", category: "pharmacy", budget_period: "2027-01" },
+    { id: "sp-groceries", date: "2027-01-12", amount_cents: 40_000, description: "Groceries", category: "groceries", budget_period: "2027-01" },
+  );
+  ledger.savings_goals.push({
+    id: "education",
+    name: "Education fund",
+    target_cents: 10_000_000,
+    target_date: "2030-01-15",
+    account_id: "notice_education",
+  });
+  ledger.debts.push({
+    id: "card",
+    name: "Credit card",
+    type: "credit_card",
+    opening_balance_cents: 320_000,
+    interest_rate_bps: 2075,
+    min_payment_cents: 50_000,
+    account_id: "credit_card",
+  });
+  ledger.external_holdings.push({
+    id: "retirement_fund",
+    name: "Retirement annuity",
+    provider: "Test Provider",
+    locked_until: "2055-06-30",
+    valuations: [
+      { date: "2026-06-30", value_cents: 80_000_000 },
+      { date: "2026-09-30", value_cents: 85_000_000 },
+      { date: "2026-12-31", value_cents: 86_000_000 },
+    ],
+  });
+  return ledger;
+}

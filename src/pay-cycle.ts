@@ -138,3 +138,59 @@ export function resolveTransactionPeriod(
     extraHolidays: settings.extra_public_holidays ?? [],
   });
 }
+
+export class PeriodBoundsError extends Error {
+  override name = "PeriodBoundsError";
+  readonly periodId: PeriodId;
+
+  constructor(periodId: PeriodId, message: string) {
+    super(message);
+    this.periodId = periodId;
+  }
+}
+
+export interface PeriodBounds {
+  /** The effective payday that funds the period. */
+  start: IsoDate;
+  /** The day before the next effective payday. */
+  end: IsoDate;
+}
+
+/**
+ * The first and last day of a budget period: from the payday in the previous
+ * month up to the day before the payday in the period's own month. Every date
+ * from `start` to `end` resolves to `periodId` with `resolveBudgetPeriod`.
+ */
+export function getPeriodBounds(
+  periodId: PeriodId,
+  settings: Pick<Settings, "pay_schedules" | "extra_public_holidays">,
+): PeriodBounds {
+  if (!isPeriodId(periodId)) throw new RangeError(`Invalid budget period "${periodId}", expected YYYY-MM`);
+  const [year, month] = periodId.split("-").map(Number) as [number, number];
+  const extraHolidays = settings.extra_public_holidays ?? [];
+
+  const earliestPayday = (y: number, m: number): IsoDate | undefined => {
+    let earliest: IsoDate | undefined;
+    for (const schedule of settings.pay_schedules) {
+      const payday = getEffectivePayday(y, m, schedule.payday_day, extraHolidays);
+      if (payday < schedule.effective_from) continue;
+      if (schedule.effective_until !== undefined && payday > schedule.effective_until) continue;
+      if (earliest === undefined || payday < earliest) earliest = payday;
+    }
+    return earliest;
+  };
+
+  const previous = addMonths(year, month, -1);
+  const start = earliestPayday(previous.year, previous.month);
+  if (start === undefined) {
+    throw new PeriodBoundsError(
+      periodId,
+      `No pay schedule has a payday in ${toPeriodId(previous.year, previous.month)} to fund ${periodId}`,
+    );
+  }
+  const next = earliestPayday(year, month);
+  if (next === undefined) {
+    throw new PeriodBoundsError(periodId, `No pay schedule has a payday in ${periodId} to end the period`);
+  }
+  return { start, end: addDays(next, -1) };
+}
