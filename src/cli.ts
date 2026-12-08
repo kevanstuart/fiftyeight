@@ -1,15 +1,264 @@
 #!/usr/bin/env node
-import { readFile } from "node:fs/promises";
+/**
+ * The `fiftyeight` command line. `main()` takes its input and output through
+ * `CliIo`, so tests can run every command in-process.
+ */
 
-const HELP = `Usage: fiftyeight [options]
+import { randomBytes } from "node:crypto";
+import { access, readFile } from "node:fs/promises";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import { analyseTransfers, getPeriodStatus } from "./budget-engine.ts";
+import { classifyRow, cleanDescription, importStatement, parseAmountCents } from "./csv-import.ts";
+import type { Classification, ImportOptions } from "./csv-import.ts";
+import { addMonths, isIsoDate, isPeriodId, toIsoDate, toPeriodId } from "./dates.ts";
+import { createLedger, LedgerNotFoundError, LedgerValidationError, loadLedger, saveLedger, validateLedger } from "./ledger.ts";
+import { PayScheduleGapError, resolveBudgetPeriod, resolveTransactionPeriod } from "./pay-cycle.ts";
+import {
+  computeReconciliation,
+  finalizeReconciliation,
+  listUnassignedSettlements,
+  periodsWithSharedActivity,
+  ReconciliationAlreadySettledError,
+} from "./reconciliation.ts";
+import { holdingsReport, trendReport } from "./reporting.ts";
+import type { TransferGroup } from "./budget-engine.ts";
+import {
+  ACCOUNT_IDS,
+  ACCOUNT_STATUSES,
+  DIRECTIONS,
+  PILLARS,
+  SPLITS,
+  TRANSACTION_KINDS,
+} from "./types.ts";
+import type {
+  AccountId,
+  CategorizationRule,
+  Cents,
+  IsoDate,
+  Ledger,
+  PeriodId,
+  Pillar,
+  SpouseExpense,
+  Transaction,
+  TransactionKind,
+} from "./types.ts";
+import {
+  createStyle,
+  createTerminalPrompter,
+  describeRow,
+  formatCents,
+  renderConfig,
+  renderHoldings,
+  renderImportSummary,
+  renderReconciliation,
+  renderRules,
+  renderSettlementChoices,
+  renderStatus,
+  renderTrends,
+  renderUnpairedTransfers,
+} from "./ui.ts";
+import type { Choice, Prompter, Style } from "./ui.ts";
+
+/** Bad arguments; exits with code 2. */
+export class UsageError extends Error {
+  override name = "UsageError";
+}
+
+export interface CliIo {
+  stdout(text: string): void;
+  stderr(text: string): void;
+  env: Readonly<Record<string, string | undefined>>;
+  cwd: string;
+  now(): Date;
+  /** Whether stdin is a terminal a person can answer prompts on. */
+  interactive: boolean;
+  /** Whether stdout is a terminal that shows colour. */
+  color: boolean;
+  /** Called once, the first time a prompt is needed. */
+  createPrompter(): Prompter;
+}
+
+export function processIo(): CliIo {
+  return {
+    stdout: (text) => process.stdout.write(`${text}\n`),
+    stderr: (text) => process.stderr.write(`${text}\n`),
+    env: process.env,
+    cwd: process.cwd(),
+    now: () => new Date(),
+    interactive: process.stdin.isTTY === true,
+    color: process.stdout.isTTY === true,
+    // Prompts go to stderr so `--json` output on stdout stays clean.
+    createPrompter: () => createTerminalPrompter(process.stdin, process.stderr),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Help
+
+const HELP = `Usage: fiftyeight <command> [options]
 
 Personal budgeting, 58/42 spouse reconciliation and Standard Bank CSV imports.
 
-Options:
-  -v, --version  Print the version
-  -h, --help     Print this help
+Commands:
+  init                         Create a new ledger
+  status [period]              Budget status for a period (default: the current one)
+  reconcile [period]           58/42 reconciliation; --settle to finalize
+  import <file> --account <id> Import a Standard Bank CSV statement
+  add <kind>                   Add a transaction, spouse expense or valuation
+  trends [year]                Calendar and Mar–Feb year trends, balances and holdings
+  config [section]             Show or change settings
+  help [command]               Help for a command
 
-Commands (status, reconcile, import, add, trends, config) arrive in a later phase.`;
+Global options:
+  --ledger <path>      Ledger file (default: $FIFTYEIGHT_LEDGER, then ./budget-ledger.json)
+  --period <YYYY-MM>   Budget period
+  --json               Machine-readable output
+  --dry-run            Show changes without saving
+  -y, --yes            Don't prompt; save without asking
+  --no-color           Plain output (also NO_COLOR)
+  -h, --help           Help
+  -v, --version        Version`;
+
+const COMMAND_HELP: Record<string, string> = {
+  init: `Usage: fiftyeight init [--opening-date YYYY-MM-DD]
+
+Creates the ledger with the default accounts and categories. Refuses to
+overwrite an existing file. Next: add pay schedules with "config schedule add".`,
+  status: `Usage: fiftyeight status [period] [--json]
+
+Shows income, spending by pillar against limits (your share and cash paid),
+variable burn rate and daily allowance, savings progress, surplus and
+unpaired transfers. Defaults to the period today falls in.`,
+  reconcile: `Usage: fiftyeight reconcile [period] [--settle] [--settlement <id>]... [--no-payment]
+
+Shows the 58/42 reconciliation and unassigned settlement payments. Defaults
+to the earliest period with shared costs that isn't settled.
+
+  --settle             Finalize the period; the unpaid balance carries forward
+  --settlement <id>    A settlement payment for this period (repeatable)
+  --no-payment         Settle with no payment, carrying the whole delta`,
+  import: `Usage: fiftyeight import <file> --account <id> [--dry-run] [--yes]
+
+Imports a Standard Bank CSV. Interactively asks how to classify rows no rule
+matches (and offers to save a rule) and whether to keep same-day repeats.
+Without a terminal or with --yes, unmatched rows are reported and repeats kept.`,
+  add: `Usage: fiftyeight add <kind> [options]
+
+Kinds: expense, income, savings, fee, transfer, settlement, spouse-expense, valuation
+
+  --amount <R>         Positive amount, e.g. 1234.50 (the kind sets the sign)
+  --date <YYYY-MM-DD>  Default: today
+  --account <id>       Default: cheque
+  --category <id>      Required for expense, income, savings, fee, spouse-expense
+  --split solo|shared  Required for expense
+  --description <text>
+  --counterparty <id>  Transfer: the other account
+  --direction in|out   Transfer: money into or out of --account (default out)
+  --refund             Expense: money back (reduces spending)
+  --outgoing           Settlement: a payment you made to your spouse
+  --period <YYYY-MM>   Override the budget period
+  --notes <text>
+
+  add valuation <holding> --value <R> [--date YYYY-MM-DD]`,
+  trends: `Usage: fiftyeight trends [year] [--json]
+
+Month-by-month figures for the calendar year and the Mar–Feb year ending in
+[year] (default: this calendar year and the Mar–Feb year containing today),
+account balances, external holdings and unpaired
+transfers.`,
+  config: `Usage: fiftyeight config [section] ...
+
+  config [show]
+  config rule [list]
+  config rule add --match <text> --kind <kind> [--category] [--split] [--direction] [--counterparty]
+  config rule remove <n>
+  config rule move <n> <to>
+  config account <id> [--suffix 1234|none] [--savings yes|no] [--status active|dormant|closed] [--name <text>]
+  config schedule add --source <text> --payday-day <1-31> --from <date> [--until <date>]
+  config schedule end <n> --until <date>
+  config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--limit <category>=<R>|none]...
+  config category add <id> --name <text> --pillar <pillar>
+  config holiday add <date>`,
+};
+
+// ---------------------------------------------------------------------------
+// Arguments
+
+const OPTIONS = {
+  ledger: { type: "string" },
+  period: { type: "string" },
+  json: { type: "boolean" },
+  "dry-run": { type: "boolean" },
+  yes: { type: "boolean", short: "y" },
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
+  "no-color": { type: "boolean" },
+  account: { type: "string" },
+  settle: { type: "boolean" },
+  settlement: { type: "string", multiple: true },
+  "no-payment": { type: "boolean" },
+  amount: { type: "string" },
+  date: { type: "string" },
+  category: { type: "string" },
+  split: { type: "string" },
+  description: { type: "string" },
+  counterparty: { type: "string" },
+  direction: { type: "string" },
+  refund: { type: "boolean" },
+  outgoing: { type: "boolean" },
+  notes: { type: "string" },
+  value: { type: "string" },
+  "opening-date": { type: "string" },
+  match: { type: "string" },
+  kind: { type: "string" },
+  suffix: { type: "string" },
+  savings: { type: "string" },
+  status: { type: "string" },
+  name: { type: "string" },
+  source: { type: "string" },
+  "payday-day": { type: "string" },
+  from: { type: "string" },
+  until: { type: "string" },
+  income: { type: "string" },
+  target: { type: "string" },
+  limit: { type: "string", multiple: true },
+  "copy-from": { type: "string" },
+  pillar: { type: "string" },
+} as const;
+
+type Values = Record<string, string | boolean | string[] | undefined>;
+
+interface Context {
+  io: CliIo;
+  values: Values;
+  positionals: string[];
+  style: Style;
+  json: boolean;
+  dryRun: boolean;
+  /** Prompts are allowed: a terminal, and no `--yes`. */
+  interactive: boolean;
+  ledgerPath: string;
+  today: IsoDate;
+  prompter(): Prompter;
+  str(name: string): string | undefined;
+  bool(name: string): boolean;
+  list(name: string): string[];
+  /** Results. */
+  out(text: string): void;
+  /** Progress and messages; on stderr with `--json` so stdout stays parseable. */
+  info(text: string): void;
+}
+
+function localDate(date: Date): IsoDate {
+  return toIsoDate(date.getFullYear(), date.getMonth() + 1, date.getDate());
+}
+
+/** `--ledger`, then `FIFTYEIGHT_LEDGER`, then `./budget-ledger.json`. */
+export function resolveLedgerPath(flag: string | undefined, io: Pick<CliIo, "env" | "cwd">): string {
+  const chosen = flag ?? io.env.FIFTYEIGHT_LEDGER;
+  return path.resolve(io.cwd, chosen === undefined || chosen === "" ? "budget-ledger.json" : chosen);
+}
 
 async function readVersion(): Promise<string> {
   const pkg: unknown = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
@@ -19,18 +268,754 @@ async function readVersion(): Promise<string> {
   throw new Error("package.json has no version");
 }
 
-export async function main(args: readonly string[]): Promise<number> {
-  const [first] = args;
-  if (first === undefined || first === "-h" || first === "--help") {
-    console.log(HELP);
+export async function main(args: readonly string[], io: CliIo = processIo()): Promise<number> {
+  let prompter: Prompter | undefined;
+  try {
+    let parsed;
+    try {
+      parsed = parseArgs({ args: [...args], options: OPTIONS, allowPositionals: true, strict: true });
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : String(error));
+    }
+    const values = parsed.values as Values;
+    const positionals = parsed.positionals;
+    const [command] = positionals;
+
+    if (values.version === true) {
+      io.stdout(await readVersion());
+      return 0;
+    }
+    if (command === undefined || command === "help" || values.help === true) {
+      const topic = command === "help" ? positionals[1] : command;
+      io.stdout(topic !== undefined && COMMAND_HELP[topic] !== undefined ? COMMAND_HELP[topic] : HELP);
+      return 0;
+    }
+
+    const json = values.json === true;
+    const ctx: Context = {
+      io,
+      values,
+      positionals,
+      style: createStyle(io.color && values["no-color"] !== true && !json && (io.env.NO_COLOR ?? "") === ""),
+      json,
+      dryRun: values["dry-run"] === true,
+      interactive: io.interactive && values.yes !== true,
+      ledgerPath: resolveLedgerPath(values.ledger as string | undefined, io),
+      today: localDate(io.now()),
+      prompter() {
+        if (!this.interactive) throw new Error("Prompting is not available without a terminal");
+        prompter ??= io.createPrompter();
+        return prompter;
+      },
+      str: (name) => (typeof values[name] === "string" ? (values[name] as string) : undefined),
+      bool: (name) => values[name] === true,
+      list: (name) => (Array.isArray(values[name]) ? (values[name] as string[]) : []),
+      out: (text) => io.stdout(text),
+      info: (text) => (json ? io.stderr(text) : io.stdout(text)),
+    };
+
+    const handler = COMMANDS[command];
+    if (handler === undefined) throw new UsageError(`Unknown command "${command}"`);
+    await handler(ctx);
     return 0;
+  } catch (error) {
+    if (error instanceof UsageError) {
+      io.stderr(`fiftyeight: ${error.message}\nRun "fiftyeight help" for usage.`);
+      return 2;
+    }
+    if (error instanceof LedgerNotFoundError) {
+      io.stderr(`fiftyeight: ${error.message}\nCreate one with "fiftyeight init", or point --ledger at an existing file.`);
+      return 1;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    io.stderr(`fiftyeight: ${message}`);
+    if (io.env.FIFTYEIGHT_DEBUG === "1" && error instanceof Error && error.stack !== undefined) io.stderr(error.stack);
+    return 1;
+  } finally {
+    prompter?.close();
   }
-  if (first === "-v" || first === "--version") {
-    console.log(await readVersion());
-    return 0;
-  }
-  console.error(`fiftyeight: "${first}" is not implemented yet. Run "fiftyeight --help".`);
-  return 1;
 }
 
-process.exitCode = await main(process.argv.slice(2));
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+/** Validates, shows the changes, then saves unless it's a dry run or the user declines. */
+async function commit(ctx: Context, ledger: Ledger, changes: readonly string[]): Promise<boolean> {
+  const result = await validateLedger(ledger);
+  if (!result.ok) throw new LedgerValidationError(result.issues, ctx.ledgerPath);
+  ctx.info(["Changes:", ...changes.map((change) => `  - ${change}`)].join("\n"));
+  if (ctx.dryRun) {
+    ctx.info("Dry run: nothing saved.");
+    return false;
+  }
+  if (ctx.interactive && !(await ctx.prompter().confirm(`Save to ${ctx.ledgerPath}?`, false))) {
+    ctx.info("Nothing saved.");
+    return false;
+  }
+  await saveLedger(ctx.ledgerPath, ledger);
+  ctx.info(`Saved ${ctx.ledgerPath}`);
+  return true;
+}
+
+function printJson(ctx: Context, value: unknown): void {
+  ctx.out(JSON.stringify(value, null, 2));
+}
+
+function newId(prefix: string): string {
+  return `${prefix}-${randomBytes(4).toString("hex")}`;
+}
+
+function nextPeriod(periodId: PeriodId): PeriodId {
+  const [year, month] = periodId.split("-").map(Number) as [number, number];
+  const next = addMonths(year, month, 1);
+  return toPeriodId(next.year, next.month);
+}
+
+/** The period from the positional argument or `--period`; they must agree. */
+function periodArgument(ctx: Context, positional: string | undefined): PeriodId | undefined {
+  const flag = ctx.str("period");
+  if (positional !== undefined && flag !== undefined && positional !== flag) {
+    throw new UsageError(`Period ${positional} and --period ${flag} disagree`);
+  }
+  const period = positional ?? flag;
+  if (period !== undefined && !isPeriodId(period)) throw new UsageError(`Invalid period "${period}", expected YYYY-MM`);
+  return period;
+}
+
+function currentPeriod(ledger: Ledger, today: IsoDate): PeriodId {
+  try {
+    return resolveBudgetPeriod(today, ledger.settings.pay_schedules, {
+      extraHolidays: ledger.settings.extra_public_holidays ?? [],
+    });
+  } catch (error) {
+    if (!(error instanceof PayScheduleGapError)) throw error;
+    throw new Error(
+      `${error.message}.\nAdd one with "fiftyeight config schedule add", or pass a period (e.g. --period ${today.slice(0, 7)}).`,
+    );
+  }
+}
+
+function parsePositiveAmount(text: string, flag: string): Cents {
+  let cents: Cents;
+  try {
+    cents = parseAmountCents(text);
+  } catch {
+    throw new UsageError(`Invalid ${flag} "${text}", expected an amount like 1234.50`);
+  }
+  if (cents <= 0) throw new UsageError(`${flag} must be more than zero`);
+  return cents;
+}
+
+function parseDate(text: string, flag: string): IsoDate {
+  if (!isIsoDate(text)) throw new UsageError(`Invalid ${flag} "${text}", expected YYYY-MM-DD`);
+  return text;
+}
+
+function oneOf<T extends string>(value: string, allowed: readonly T[], what: string): T {
+  if (!(allowed as readonly string[]).includes(value)) {
+    throw new UsageError(`Invalid ${what} "${value}"; expected one of ${allowed.join(", ")}`);
+  }
+  return value as T;
+}
+
+function requireCategory(ledger: Ledger, category: string): string {
+  if (!ledger.categories.some((entry) => entry.id === category)) {
+    throw new UsageError(`Unknown category "${category}". Add it with "fiftyeight config category add".`);
+  }
+  return category;
+}
+
+function categoryChoices(ledger: Ledger): Choice[] {
+  return ledger.categories.map((category) => ({ value: category.id, label: `${category.id} (${category.pillar})` }));
+}
+
+function accountChoices(ledger: Ledger, exclude?: AccountId): Choice<AccountId>[] {
+  return ledger.accounts
+    .filter((account) => account.id !== exclude)
+    .map((account) => ({ value: account.id, label: `${account.id} (${account.name})` }));
+}
+
+const NEEDS_CATEGORY: readonly TransactionKind[] = ["income", "expense", "savings", "fee"];
+
+/** Asks how to classify an unmatched statement row. */
+async function promptClassification(
+  ctx: Context,
+  ledger: Ledger,
+  ownAccount: AccountId,
+): Promise<Classification | "skip"> {
+  const prompter = ctx.prompter();
+  const kind = await prompter.choose("Kind?", [
+    ...TRANSACTION_KINDS.map((value) => ({ value, label: value })),
+    { value: "skip", label: "skip this row" },
+  ] as Choice<TransactionKind | "skip">[]);
+  if (kind === "skip") return "skip";
+  const classification: Classification = { kind };
+  if (NEEDS_CATEGORY.includes(kind)) classification.category = await prompter.choose("Category?", categoryChoices(ledger));
+  if (kind === "expense") {
+    classification.split = await prompter.choose("Split?", SPLITS.map((value) => ({ value, label: value })), "solo");
+  }
+  if (kind === "transfer") {
+    const counterparty = await prompter.choose("Other account?", [
+      ...accountChoices(ledger, ownAccount),
+      { value: "unknown", label: "unknown" },
+    ] as Choice<AccountId | "unknown">[]);
+    if (counterparty !== "unknown") classification.counterparty_account_id = counterparty;
+  }
+  return classification;
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+type Command = (ctx: Context) => Promise<void>;
+
+const COMMANDS: Record<string, Command> = {
+  init: runInit,
+  status: runStatus,
+  reconcile: runReconcile,
+  import: runImport,
+  add: runAdd,
+  trends: runTrends,
+  config: runConfig,
+};
+
+async function runInit(ctx: Context): Promise<void> {
+  const exists = await access(ctx.ledgerPath).then(
+    () => true,
+    () => false,
+  );
+  if (exists) throw new Error(`${ctx.ledgerPath} already exists; init never overwrites a ledger`);
+  const openingDate = parseDate(ctx.str("opening-date") ?? ctx.today, "--opening-date");
+  const ledger = createLedger({ openingDate });
+  if (await commit(ctx, ledger, [`Create ${ctx.ledgerPath} with the default accounts and categories`])) {
+    ctx.info('Next: set opening balances in the file, then add pay schedules with "fiftyeight config schedule add".');
+  }
+}
+
+async function runStatus(ctx: Context): Promise<void> {
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const period = periodArgument(ctx, ctx.positionals[1]) ?? currentPeriod(ledger, ctx.today);
+  const status = getPeriodStatus(ledger, period, { asOf: ctx.today });
+  if (ctx.json) printJson(ctx, status);
+  else ctx.out(renderStatus(status, ctx.style));
+}
+
+/** The earliest period with shared costs that isn't settled, else the current period. */
+function defaultReconcilePeriod(ledger: Ledger, today: IsoDate): PeriodId {
+  const settled = new Set(ledger.reconciliations.filter((r) => r.status === "settled").map((r) => r.period_id));
+  return periodsWithSharedActivity(ledger).find((period) => !settled.has(period)) ?? currentPeriod(ledger, today);
+}
+
+async function runReconcile(ctx: Context): Promise<void> {
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const period = periodArgument(ctx, ctx.positionals[1]) ?? defaultReconcilePeriod(ledger, ctx.today);
+  const stored = ledger.reconciliations.find((reconciliation) => reconciliation.period_id === period);
+  const unassigned = listUnassignedSettlements(ledger);
+
+  if (!ctx.bool("settle")) {
+    const reconciliation = stored?.status === "settled" ? stored : computeReconciliation(ledger, period);
+    if (ctx.json) {
+      printJson(ctx, { reconciliation, unassigned_settlements: unassigned });
+      return;
+    }
+    ctx.out(renderReconciliation(reconciliation, ledger.settings.reconciliation, ctx.style));
+    if (reconciliation.status !== "settled") {
+      ctx.out(`\n${renderSettlementChoices(unassigned)}\n\nSettle with: fiftyeight reconcile ${period} --settle`);
+    }
+    return;
+  }
+
+  if (stored?.status === "settled") throw new ReconciliationAlreadySettledError(period);
+  let ids = ctx.list("settlement");
+  if (ids.length > 0 && ctx.bool("no-payment")) throw new UsageError("--settlement and --no-payment can't be combined");
+  if (ids.length === 0 && !ctx.bool("no-payment")) {
+    if (!ctx.interactive) throw new UsageError("Pass --settlement <id> (repeatable), or --no-payment to settle with nothing paid");
+    ctx.info(renderReconciliation(computeReconciliation(ledger, period), ledger.settings.reconciliation, ctx.style));
+    ids = await ctx.prompter().chooseMany(
+      "Which payments settle this period?",
+      unassigned.map((transaction) => ({
+        value: transaction.id,
+        label: `${transaction.posted_date}  ${formatCents(transaction.amount_cents)}  ${transaction.description_raw}`,
+      })),
+    );
+  }
+
+  const updated = finalizeReconciliation(ledger, period, {
+    settlementTransactionIds: ids,
+    finalizedAt: ctx.io.now().toISOString(),
+  });
+  const snapshot = updated.reconciliations.find((reconciliation) => reconciliation.period_id === period)!;
+  if (ctx.json) printJson(ctx, { reconciliation: snapshot });
+  else ctx.out(renderReconciliation(snapshot, ledger.settings.reconciliation, ctx.style));
+  await commit(ctx, updated, [
+    `Settle ${period}: delta ${formatCents(snapshot.delta_cents)}, settled ${formatCents(snapshot.settled_cents)}, ` +
+      `${formatCents(snapshot.carried_forward_cents)} carried into ${nextPeriod(period)}`,
+  ]);
+}
+
+async function runImport(ctx: Context): Promise<void> {
+  const file = ctx.positionals[1];
+  if (file === undefined) throw new UsageError("import needs a CSV file");
+  const accountFlag = ctx.str("account");
+  if (accountFlag === undefined) throw new UsageError("import needs --account <id>");
+  const accountId = oneOf(accountFlag, ACCOUNT_IDS, "account");
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const text = await readFile(path.resolve(ctx.io.cwd, file), "utf8");
+
+  const learned: CategorizationRule[] = [];
+  const options: ImportOptions = { accountId };
+  if (ctx.interactive) {
+    const prompter = ctx.prompter();
+    options.classifyUnmatched = async (row) => {
+      const fromLearned = classifyRow(row, learned);
+      if (fromLearned !== undefined) return fromLearned;
+      ctx.info(`\nNo rule matches: ${describeRow(row)}`);
+      const classification = await promptClassification(ctx, ledger, accountId);
+      if (classification !== "skip" && (await prompter.confirm("Save a rule for rows like this?", true))) {
+        const suggestion = cleanDescription(row.description) || cleanDescription(row.tx_type);
+        const match = (await prompter.ask("Match text", suggestion)).trim();
+        if (match !== "") {
+          const rule: CategorizationRule = { match, ...classification };
+          if (classification.kind === "income" || classification.kind === "settlement") {
+            rule.direction = row.amount_cents < 0 ? "out" : "in";
+          }
+          learned.push(rule);
+        }
+      }
+      return classification;
+    };
+    options.confirmDuplicate = (row, { previous }) =>
+      prompter.confirm(
+        `\nSame-day repeat in this statement:\n  ${describeRow(previous)}\n  ${describeRow(row)}\nKeep both?`,
+        true,
+      );
+  }
+
+  const result = await importStatement(text, ledger, options);
+  const updated = structuredClone(ledger);
+  for (const leg of result.updated_transactions) {
+    const index = updated.transactions.findIndex((transaction) => transaction.id === leg.id);
+    updated.transactions[index] = leg;
+  }
+  updated.transactions.push(...result.transactions);
+  updated.settings.categorization_rules.push(...learned);
+
+  const newIds = new Set(result.transactions.map((transaction) => transaction.id));
+  const unpaired = analyseTransfers(updated).filter(
+    (group) => group.status !== "paired" && group.legs.some((leg) => newIds.has(leg.id)),
+  );
+  if (ctx.json) {
+    printJson(ctx, {
+      summary: result.summary,
+      transaction_ids: [...newIds],
+      rules_added: learned,
+      unpaired_transfers: unpaired,
+    });
+  } else {
+    ctx.out(renderImportSummary(result.summary, unpaired, ctx.style));
+  }
+
+  if (result.transactions.length === 0 && learned.length === 0 && result.updated_transactions.length === 0) {
+    ctx.info("Nothing new to save.");
+    return;
+  }
+  const changes = [`Add ${result.transactions.length} transaction(s) to ${accountId}`];
+  if (result.updated_transactions.length > 0) {
+    changes.push(`Pair ${result.updated_transactions.length} existing transfer leg(s)`);
+  }
+  for (const rule of learned) changes.push(`Add rule "${rule.match}" → ${rule.kind}${rule.category ? ` / ${rule.category}` : ""}`);
+  await commit(ctx, updated, changes);
+}
+
+const ADD_KINDS = ["expense", "income", "savings", "fee", "transfer", "settlement", "spouse-expense", "valuation"] as const;
+type AddKind = (typeof ADD_KINDS)[number];
+
+async function runAdd(ctx: Context): Promise<void> {
+  const kindArg = ctx.positionals[1];
+  if (kindArg === undefined) throw new UsageError(`add needs a kind: ${ADD_KINDS.join(", ")}`);
+  const kind = oneOf<AddKind>(kindArg, ADD_KINDS, "kind");
+  const ledger = await loadLedger(ctx.ledgerPath);
+  if (kind === "valuation") return addValuation(ctx, ledger);
+
+  const missing: string[] = [];
+  const prompter = ctx.interactive ? ctx.prompter() : undefined;
+  const text = async (flag: string, question: string, required: boolean, fallback?: string) => {
+    const value = ctx.str(flag) ?? (prompter === undefined ? fallback : (await prompter.ask(question, fallback)) || undefined);
+    if (value === undefined && required) missing.push(`--${flag}`);
+    return value;
+  };
+  const choice = async <T extends string>(flag: string, question: string, choices: Choice<T>[], fallback?: T) => {
+    const value = ctx.str(flag);
+    if (value !== undefined) return value;
+    if (prompter !== undefined) return prompter.choose(question, choices, fallback);
+    if (fallback === undefined) missing.push(`--${flag}`);
+    return fallback;
+  };
+
+  const amountText = await text("amount", "Amount (R)?", true);
+  const date = parseDate((await text("date", "Date?", true, ctx.today)) ?? ctx.today, "--date");
+  const description = await text("description", "Description?", true);
+  const needsCategory = kind === "spouse-expense" || (NEEDS_CATEGORY as readonly string[]).includes(kind);
+  const category = needsCategory ? await choice("category", "Category?", categoryChoices(ledger)) : undefined;
+  const split =
+    kind === "expense" ? await choice("split", "Split?", SPLITS.map((value) => ({ value, label: value })), undefined) : undefined;
+  const accountText =
+    kind === "spouse-expense" ? undefined : await choice("account", "Account?", accountChoices(ledger), "cheque");
+  const counterpartyText =
+    kind === "transfer"
+      ? await choice(
+          "counterparty",
+          "Other account?",
+          [...accountChoices(ledger, accountText as AccountId), { value: "unknown", label: "unknown" }],
+          "unknown",
+        )
+      : undefined;
+  if (missing.length > 0) throw new UsageError(`add ${kind} is missing ${missing.join(", ")}`);
+
+  const amount = parsePositiveAmount(amountText!, "--amount");
+  if (category !== undefined) requireCategory(ledger, category);
+  const periodOverride = periodArgument(ctx, undefined);
+  const notes = ctx.str("notes");
+  const updated = structuredClone(ledger);
+
+  if (kind === "spouse-expense") {
+    const expense: SpouseExpense = {
+      id: newId("se"),
+      date,
+      amount_cents: amount,
+      description: description!,
+      category: category!,
+      budget_period:
+        periodOverride ??
+        resolveBudgetPeriod(date, ledger.settings.pay_schedules, { extraHolidays: ledger.settings.extra_public_holidays ?? [] }),
+      ...(notes !== undefined && { notes }),
+    };
+    updated.spouse_expenses.push(expense);
+    if (ctx.json) printJson(ctx, expense);
+    await commit(ctx, updated, [
+      `Add spouse expense ${formatCents(amount)} on ${date} (${expense.category}) in ${expense.budget_period}`,
+    ]);
+    return;
+  }
+
+  const accountId = oneOf(accountText!, ACCOUNT_IDS, "account");
+  if (!ledger.accounts.some((account) => account.id === accountId)) throw new UsageError(`Account "${accountId}" is not registered`);
+  let sign: 1 | -1;
+  switch (kind) {
+    case "expense":
+      sign = ctx.bool("refund") ? 1 : -1;
+      break;
+    case "income":
+      sign = 1;
+      break;
+    case "settlement":
+      sign = ctx.bool("outgoing") ? -1 : 1;
+      break;
+    case "transfer":
+      sign = oneOf(ctx.str("direction") ?? "out", DIRECTIONS, "direction") === "in" ? 1 : -1;
+      break;
+    default:
+      sign = -1;
+  }
+
+  const id = newId("m");
+  const transaction: Transaction = {
+    id,
+    account_id: accountId,
+    posted_date: date,
+    amount_cents: sign * amount,
+    description_raw: description!,
+    kind,
+    budget_period: periodOverride ?? resolveTransactionPeriod({ posted_date: date }, ledger.settings),
+    source: "manual",
+    ...(category !== undefined && { category }),
+    ...(split !== undefined && { split: oneOf(split, SPLITS, "split") }),
+    ...(notes !== undefined && { notes }),
+  };
+  if (kind === "transfer") {
+    transaction.transfer_group_id = `tg-${id}`;
+    if (counterpartyText !== undefined && counterpartyText !== "unknown") {
+      transaction.counterparty_account_id = oneOf(counterpartyText, ACCOUNT_IDS, "counterparty");
+    }
+  }
+  updated.transactions.push(transaction);
+  if (ctx.json) printJson(ctx, transaction);
+  const detail = [transaction.category, transaction.split, transaction.counterparty_account_id && `↔ ${transaction.counterparty_account_id}`]
+    .filter(Boolean)
+    .join(", ");
+  await commit(ctx, updated, [
+    `Add ${kind} ${formatCents(transaction.amount_cents)} on ${date} to ${accountId}${detail ? ` (${detail})` : ""} in ${transaction.budget_period}`,
+  ]);
+}
+
+async function addValuation(ctx: Context, ledger: Ledger): Promise<void> {
+  const holdingId = ctx.positionals[2];
+  if (holdingId === undefined) throw new UsageError("add valuation needs a holding id");
+  const index = ledger.external_holdings.findIndex((holding) => holding.id === holdingId);
+  if (index === -1) throw new UsageError(`Unknown holding "${holdingId}"`);
+  const valueText = ctx.str("value") ?? (ctx.interactive ? await ctx.prompter().ask("Value (R)?") : undefined);
+  if (valueText === undefined || valueText === "") throw new UsageError("add valuation is missing --value");
+  const value = parsePositiveAmount(valueText, "--value");
+  const date = parseDate(ctx.str("date") ?? ctx.today, "--date");
+  const updated = structuredClone(ledger);
+  const holding = updated.external_holdings[index]!;
+  if (holding.valuations.some((valuation) => valuation.date === date)) {
+    throw new UsageError(`${holding.name} already has a valuation on ${date}`);
+  }
+  holding.valuations.push({ date, value_cents: value });
+  holding.valuations.sort((a, b) => a.date.localeCompare(b.date));
+  if (ctx.json) printJson(ctx, { holding_id: holdingId, date, value_cents: value });
+  await commit(ctx, updated, [`Value ${holding.name} at ${formatCents(value)} on ${date}`]);
+}
+
+async function runTrends(ctx: Context): Promise<void> {
+  const yearArg = ctx.positionals[1];
+  if (yearArg !== undefined && !/^\d{4}$/.test(yearArg)) throw new UsageError(`Invalid year "${yearArg}", expected YYYY`);
+  const year = Number(yearArg ?? ctx.today.slice(0, 4));
+  // Without a year, show the Mar–Feb year that contains today.
+  const marFebYear = yearArg === undefined && Number(ctx.today.slice(5, 7)) >= 3 ? year + 1 : year;
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const calendar = trendReport(ledger, { basis: "calendar", from: `${year}-01`, to: `${year}-12` });
+  const marFeb = trendReport(ledger, { basis: "tax", from: toPeriodId(marFebYear - 1, 3), to: toPeriodId(marFebYear, 2) });
+  const holdings = holdingsReport(ledger, { asOf: ctx.today });
+  const unpaired = new Map<string, TransferGroup>();
+  for (const group of [...calendar.unpaired_transfers, ...marFeb.unpaired_transfers]) unpaired.set(group.group_id, group);
+  const unpairedList = [...unpaired.values()].sort((a, b) => a.date.localeCompare(b.date));
+
+  if (ctx.json) {
+    printJson(ctx, { calendar_year: calendar, mar_feb_year: marFeb, holdings, unpaired_transfers: unpairedList });
+    return;
+  }
+  ctx.out(
+    [
+      renderTrends(calendar, "Calendar year", ctx.style),
+      renderTrends(marFeb, "Mar–Feb year", ctx.style),
+      renderHoldings(holdings, ctx.style),
+      renderUnpairedTransfers(unpairedList, ctx.style),
+    ].join("\n\n"),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Config
+
+function parseIndex(text: string | undefined, count: number, what: string): number {
+  const index = Number(text);
+  if (text === undefined || !Number.isInteger(index) || index < 1 || index > count) {
+    throw new UsageError(`Expected a ${what} number from 1 to ${count}${text === undefined ? "" : `, got "${text}"`}`);
+  }
+  return index - 1;
+}
+
+async function runConfig(ctx: Context): Promise<void> {
+  const [, section = "show", action, ...rest] = ctx.positionals;
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const updated = structuredClone(ledger);
+
+  switch (section) {
+    case "show":
+      if (ctx.json) printJson(ctx, { settings: ledger.settings, accounts: ledger.accounts, categories: ledger.categories });
+      else ctx.out(renderConfig(ledger, ctx.style));
+      return;
+
+    case "rule":
+    case "rules": {
+      const rules = updated.settings.categorization_rules;
+      switch (action ?? "list") {
+        case "list":
+          if (ctx.json) printJson(ctx, ledger.settings.categorization_rules);
+          else ctx.out(renderRules(ledger));
+          return;
+        case "add": {
+          const match = ctx.str("match");
+          const kind = ctx.str("kind");
+          if (match === undefined || kind === undefined) throw new UsageError("config rule add needs --match and --kind");
+          const rule: CategorizationRule = { match, kind: oneOf(kind, TRANSACTION_KINDS, "kind") };
+          const category = ctx.str("category");
+          const split = ctx.str("split");
+          const direction = ctx.str("direction");
+          const counterparty = ctx.str("counterparty");
+          if (category !== undefined) rule.category = requireCategory(ledger, category);
+          if (split !== undefined) rule.split = oneOf(split, SPLITS, "split");
+          if (direction !== undefined) rule.direction = oneOf(direction, DIRECTIONS, "direction");
+          if (counterparty !== undefined) rule.counterparty_account_id = oneOf(counterparty, ACCOUNT_IDS, "counterparty");
+          rules.push(rule);
+          await commit(ctx, updated, [`Add rule ${rules.length}: "${match}" → ${rule.kind}`]);
+          return;
+        }
+        case "remove": {
+          const index = parseIndex(rest[0], rules.length, "rule");
+          const [removed] = rules.splice(index, 1);
+          await commit(ctx, updated, [`Remove rule ${index + 1}: "${removed!.match}"`]);
+          return;
+        }
+        case "move": {
+          const from = parseIndex(rest[0], rules.length, "rule");
+          const to = parseIndex(rest[1], rules.length, "rule");
+          const [moved] = rules.splice(from, 1);
+          rules.splice(to, 0, moved!);
+          await commit(ctx, updated, [`Move rule "${moved!.match}" from ${from + 1} to ${to + 1}`]);
+          return;
+        }
+        default:
+          throw new UsageError(`Unknown rule action "${action}"`);
+      }
+    }
+
+    case "account": {
+      if (action === undefined) throw new UsageError("config account needs an account id");
+      const account = updated.accounts.find((candidate) => candidate.id === action);
+      if (account === undefined) throw new UsageError(`Unknown account "${action}"`);
+      const changes: string[] = [];
+      const suffix = ctx.str("suffix");
+      if (suffix !== undefined) {
+        if (suffix === "none") delete account.number_suffix;
+        else if (/^\d{4}$/.test(suffix)) account.number_suffix = suffix;
+        else throw new UsageError(`Invalid --suffix "${suffix}", expected 4 digits or "none"`);
+        changes.push(`Set ${account.id} number suffix to ${suffix}`);
+      }
+      const savings = ctx.str("savings");
+      if (savings !== undefined) {
+        account.counts_toward_savings = oneOf(savings, ["yes", "no"] as const, "--savings") === "yes";
+        changes.push(`Set ${account.id} counts toward savings: ${savings}`);
+      }
+      const status = ctx.str("status");
+      if (status !== undefined) {
+        account.status = oneOf(status, ACCOUNT_STATUSES, "status");
+        changes.push(`Set ${account.id} status to ${status}`);
+      }
+      const name = ctx.str("name");
+      if (name !== undefined) {
+        account.name = name;
+        changes.push(`Rename ${account.id} to "${name}"`);
+      }
+      if (changes.length === 0) {
+        if (ctx.json) printJson(ctx, account);
+        else ctx.out(renderConfig({ ...ledger, accounts: [account] }, ctx.style).split("\n\n")[1]!);
+        return;
+      }
+      await commit(ctx, updated, changes);
+      return;
+    }
+
+    case "schedule": {
+      const schedules = updated.settings.pay_schedules;
+      if (action === "add") {
+        const source = ctx.str("source");
+        const day = ctx.str("payday-day");
+        const from = ctx.str("from");
+        if (source === undefined || day === undefined || from === undefined) {
+          throw new UsageError("config schedule add needs --source, --payday-day and --from");
+        }
+        const payday = Number(day);
+        if (!Number.isInteger(payday) || payday < 1 || payday > 31) throw new UsageError("--payday-day must be 1–31");
+        const until = ctx.str("until");
+        schedules.push({
+          source,
+          payday_day: payday,
+          effective_from: parseDate(from, "--from"),
+          ...(until !== undefined && { effective_until: parseDate(until, "--until") }),
+        });
+        schedules.sort((a, b) => a.effective_from.localeCompare(b.effective_from));
+        await commit(ctx, updated, [`Add pay schedule "${source}" on day ${payday} from ${from}${until ? ` until ${until}` : ""}`]);
+        return;
+      }
+      if (action === "end") {
+        const index = parseIndex(rest[0], schedules.length, "schedule");
+        const until = ctx.str("until");
+        if (until === undefined) throw new UsageError("config schedule end needs --until");
+        schedules[index]!.effective_until = parseDate(until, "--until");
+        await commit(ctx, updated, [`End pay schedule "${schedules[index]!.source}" on ${until}`]);
+        return;
+      }
+      throw new UsageError('config schedule needs "add" or "end"');
+    }
+
+    case "budget": {
+      if (action === undefined || !isPeriodId(action)) throw new UsageError("config budget needs a period (YYYY-MM)");
+      const periods = updated.budget_periods;
+      let budget = periods.find((period) => period.id === action);
+      const copyFrom = ctx.str("copy-from");
+      const income = ctx.str("income");
+      const target = ctx.str("target");
+      const limits = ctx.list("limit");
+      if (copyFrom === undefined && income === undefined && target === undefined && limits.length === 0) {
+        if (budget === undefined) ctx.out(`No budget is set for ${action}.`);
+        else if (ctx.json) printJson(ctx, budget);
+        else {
+          ctx.out(`Budget ${action}: income ${formatCents(budget.income_expected_cents)}, savings target ${formatCents(budget.savings_target_cents)}`);
+          for (const [category, cents] of Object.entries(budget.category_limits)) ctx.out(`  ${category}: ${formatCents(cents)}`);
+        }
+        return;
+      }
+      const changes: string[] = [];
+      if (budget === undefined) {
+        budget = { id: action, income_expected_cents: 0, savings_target_cents: 0, category_limits: {} };
+        periods.push(budget);
+        periods.sort((a, b) => a.id.localeCompare(b.id));
+        changes.push(`Create budget ${action}`);
+      }
+      if (copyFrom !== undefined) {
+        const source = ledger.budget_periods.find((period) => period.id === copyFrom);
+        if (source === undefined) throw new UsageError(`No budget to copy from ${copyFrom}`);
+        budget.income_expected_cents = source.income_expected_cents;
+        budget.savings_target_cents = source.savings_target_cents;
+        budget.category_limits = { ...source.category_limits };
+        changes.push(`Copy income, target and limits from ${copyFrom}`);
+      }
+      if (income !== undefined) {
+        budget.income_expected_cents = income === "0" ? 0 : parsePositiveAmount(income, "--income");
+        changes.push(`Expected income ${formatCents(budget.income_expected_cents)}`);
+      }
+      if (target !== undefined) {
+        budget.savings_target_cents = target === "0" ? 0 : parsePositiveAmount(target, "--target");
+        changes.push(`Savings target ${formatCents(budget.savings_target_cents)}`);
+      }
+      for (const entry of limits) {
+        const [category, amount] = entry.split("=");
+        if (category === undefined || amount === undefined || category === "") {
+          throw new UsageError(`Invalid --limit "${entry}", expected <category>=<amount> or <category>=none`);
+        }
+        requireCategory(ledger, category);
+        if (amount === "none") {
+          delete budget.category_limits[category];
+          changes.push(`Remove ${category} limit`);
+        } else {
+          budget.category_limits[category] = parsePositiveAmount(amount, "--limit");
+          changes.push(`${category} limit ${formatCents(budget.category_limits[category])}`);
+        }
+      }
+      await commit(ctx, updated, changes);
+      return;
+    }
+
+    case "category": {
+      if (action !== "add") throw new UsageError('config category needs "add"');
+      const id = rest[0];
+      const name = ctx.str("name");
+      const pillar = ctx.str("pillar");
+      if (id === undefined || name === undefined || pillar === undefined) {
+        throw new UsageError("config category add needs an id, --name and --pillar");
+      }
+      if (!/^[a-z][a-z0-9_]*$/.test(id)) throw new UsageError(`Invalid category id "${id}"; use lower_snake_case`);
+      updated.categories.push({ id, name, pillar: oneOf<Pillar>(pillar, PILLARS, "pillar") });
+      await commit(ctx, updated, [`Add category ${id} (${pillar})`]);
+      return;
+    }
+
+    case "holiday": {
+      if (action !== "add") throw new UsageError('config holiday needs "add"');
+      const date = parseDate(rest[0] ?? "", "holiday date");
+      const holidays = (updated.settings.extra_public_holidays ??= []);
+      holidays.push(date);
+      holidays.sort();
+      await commit(ctx, updated, [`Add public holiday ${date}`]);
+      return;
+    }
+
+    default:
+      throw new UsageError(`Unknown config section "${section}"`);
+  }
+}
+
+if (import.meta.main) process.exitCode = await main(process.argv.slice(2));

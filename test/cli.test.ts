@@ -1,0 +1,639 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { promisify } from "node:util";
+import { getPeriodStatus } from "../src/budget-engine.ts";
+import { main, resolveLedgerPath } from "../src/cli.ts";
+import { loadLedger, saveLedger } from "../src/ledger.ts";
+import type { Ledger } from "../src/types.ts";
+import { matchChoice } from "../src/ui.ts";
+import type { Choice, Prompter } from "../src/ui.ts";
+import { CHEQUE_CSV, engineLedger, importLedger } from "./helpers.ts";
+
+// ---------------------------------------------------------------------------
+// Harness
+
+type Answer = string | boolean | string[];
+interface Step {
+  /** The prompt text must match. */
+  expect: RegExp;
+  answer: Answer;
+}
+
+/** Answers prompts in order, failing on any prompt the test didn't script. */
+function scriptedPrompter(steps: Step[]): Prompter & { remaining: () => Step[] } {
+  const queue = [...steps];
+  const next = (question: string): Answer => {
+    const step = queue.shift();
+    assert.ok(step !== undefined, `Unexpected prompt: ${question}`);
+    assert.match(question, step.expect, `Prompt order: expected ${step.expect}, got "${question}"`);
+    return step.answer;
+  };
+  return {
+    async ask(question, defaultValue) {
+      const answer = next(question);
+      return answer === "" ? (defaultValue ?? "") : String(answer);
+    },
+    async confirm(question) {
+      const answer = next(question);
+      assert.equal(typeof answer, "boolean", `confirm "${question}" needs a boolean answer`);
+      return answer as boolean;
+    },
+    async choose<T extends string>(question: string, choices: readonly Choice<T>[]) {
+      const value = matchChoice(String(next(question)), choices);
+      assert.ok(value !== undefined, `No choice matches for "${question}"`);
+      return value;
+    },
+    async chooseMany<T extends string>(question: string) {
+      return next(question) as T[];
+    },
+    close() {},
+    remaining: () => queue,
+  };
+}
+
+interface RunOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  /** Local date-time; defaults to noon on 8 Jan 2027 (period 2027-01). */
+  now?: Date;
+  steps?: Step[];
+}
+
+interface RunResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+async function run(args: string[], options: RunOptions = {}): Promise<RunResult> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const prompter = options.steps === undefined ? undefined : scriptedPrompter(options.steps);
+  const code = await main(args, {
+    stdout: (text) => stdout.push(text),
+    stderr: (text) => stderr.push(text),
+    env: options.env ?? {},
+    cwd: options.cwd ?? tmpdir(),
+    now: () => options.now ?? new Date(2027, 0, 8, 12),
+    interactive: prompter !== undefined,
+    color: false,
+    createPrompter: () => {
+      assert.ok(prompter !== undefined, "A prompt was opened in a non-interactive run");
+      return prompter;
+    },
+  });
+  if (prompter !== undefined) assert.deepEqual(prompter.remaining(), [], "Not every scripted prompt was used");
+  return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+}
+
+let dir: string;
+let counter = 0;
+
+before(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), "fiftyeight-cli-"));
+});
+after(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+/** Writes a fresh ledger file and returns its path. */
+async function ledgerFile(ledger: Ledger = engineLedger()): Promise<string> {
+  const file = path.join(dir, `ledger-${++counter}.json`);
+  await saveLedger(file, ledger);
+  return file;
+}
+
+async function csvFile(text: string): Promise<string> {
+  const file = path.join(dir, `statement-${++counter}.csv`);
+  await writeFile(file, text);
+  return file;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+describe("basics", () => {
+  it("prints help and version", async () => {
+    const help = await run([]);
+    assert.equal(help.code, 0);
+    assert.match(help.stdout, /Usage: fiftyeight <command>/);
+    assert.match((await run(["help", "reconcile"])).stdout, /--no-payment/);
+    assert.match((await run(["add", "--help"])).stdout, /spouse-expense/);
+    assert.match((await run(["--version"])).stdout, /^\d+\.\d+\.\d+$/);
+  });
+
+  it("exits 2 on unknown commands and options", async () => {
+    const unknown = await run(["bogus"]);
+    assert.equal(unknown.code, 2);
+    assert.match(unknown.stderr, /Unknown command "bogus"/);
+    assert.equal((await run(["status", "--bogus"])).code, 2);
+  });
+
+  it("suggests init when the ledger is missing", async () => {
+    const result = await run(["status", "--ledger", path.join(dir, "missing.json")]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /fiftyeight init/);
+  });
+});
+
+describe("ledger path", () => {
+  it("prefers --ledger, then FIFTYEIGHT_LEDGER, then ./budget-ledger.json", () => {
+    const io = { cwd: "/work", env: { FIFTYEIGHT_LEDGER: "from-env.json" } };
+    assert.equal(resolveLedgerPath("flag.json", io), path.resolve("/work/flag.json"));
+    assert.equal(resolveLedgerPath(undefined, io), path.resolve("/work/from-env.json"));
+    assert.equal(resolveLedgerPath(undefined, { cwd: "/work", env: {} }), path.resolve("/work/budget-ledger.json"));
+  });
+
+  it("reads the ledger named by the environment variable", async () => {
+    const file = await ledgerFile();
+    const result = await run(["status"], { env: { FIFTYEIGHT_LEDGER: file } });
+    assert.equal(result.code, 0, result.stderr);
+  });
+
+  it("reads budget-ledger.json from the working directory", async () => {
+    const cwd = await mkdtemp(path.join(dir, "cwd-"));
+    await saveLedger(path.join(cwd, "budget-ledger.json"), engineLedger());
+    assert.equal((await run(["status"], { cwd })).code, 0);
+  });
+});
+
+describe("init", () => {
+  it("creates a valid ledger and refuses to overwrite it", async () => {
+    const file = path.join(dir, "new-ledger.json");
+    const created = await run(["init", "--ledger", file, "--opening-date", "2026-11-01"]);
+    assert.equal(created.code, 0, created.stderr);
+    const ledger = await loadLedger(file);
+    assert.equal(ledger.accounts[0]?.opening_date, "2026-11-01");
+    const again = await run(["init", "--ledger", file]);
+    assert.equal(again.code, 1);
+    assert.match(again.stderr, /already exists/);
+  });
+
+  it("writes nothing on a dry run", async () => {
+    const file = path.join(dir, "dry-init.json");
+    assert.equal((await run(["init", "--ledger", file, "--dry-run"])).code, 0);
+    await assert.rejects(readFile(file));
+  });
+});
+
+describe("status", () => {
+  const periodOn = async (file: string, now: Date) => {
+    const result = await run(["status", "--ledger", file, "--json"], { now });
+    assert.equal(result.code, 0, result.stderr);
+    return (JSON.parse(result.stdout) as { period_id: string }).period_id;
+  };
+
+  it("defaults to the period today resolves to", async () => {
+    const file = await ledgerFile();
+    assert.equal(await periodOn(file, new Date(2026, 11, 23, 12)), "2026-12");
+    assert.equal(await periodOn(file, new Date(2026, 11, 24, 12)), "2027-01"); // payday before Christmas
+    assert.equal(await periodOn(file, new Date(2027, 0, 25, 12)), "2027-02");
+  });
+
+  it("prints the engine's status as JSON", async () => {
+    const file = await ledgerFile();
+    const result = await run(["status", "2027-01", "--ledger", file, "--json"]);
+    assert.deepEqual(JSON.parse(result.stdout), getPeriodStatus(engineLedger(), "2027-01", { asOf: "2027-01-08" }));
+  });
+
+  it("renders buckets, burn, savings and unpaired transfers", async () => {
+    const result = await run(["status", "--period", "2027-01", "--ledger", await ledgerFile()]);
+    assert.equal(result.code, 0, result.stderr);
+    for (const text of [
+      "Budget period 2027-01",
+      "24 Dec 2026 – 24 Jan 2027",
+      "Fixed obligations",
+      "Variable pool",
+      "Bank fees",
+      "R1,244.00", // groceries: your share
+      "Variable burn: R146.50/day",
+      "R109.18/day left for 17 days",
+      "R9,500.00 of R10,000.00 (95.0%)",
+      "savings rate 15.8%",
+      "awaiting import (2)",
+    ]) {
+      assert.ok(result.stdout.includes(text), `missing "${text}" in:\n${result.stdout}`);
+    }
+  });
+
+  it("explains how to fix a missing pay schedule", async () => {
+    const ledger = engineLedger();
+    ledger.settings.pay_schedules = [];
+    const result = await run(["status", "--ledger", await ledgerFile(ledger)]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /config schedule add/);
+  });
+
+  it("rejects conflicting or malformed periods", async () => {
+    const file = await ledgerFile();
+    assert.equal((await run(["status", "2027-01", "--period", "2027-02", "--ledger", file])).code, 2);
+    assert.equal((await run(["status", "2027-13", "--ledger", file])).code, 2);
+  });
+});
+
+describe("writes", () => {
+  const addArgs = (file: string, ...extra: string[]) => [
+    "add",
+    "expense",
+    "--ledger",
+    file,
+    "--amount",
+    "250.50",
+    "--date",
+    "2027-01-10",
+    "--category",
+    "groceries",
+    "--split",
+    "shared",
+    "--description",
+    "FRESH MART",
+    "--account",
+    "cheque",
+    ...extra,
+  ];
+
+  it("leave the file untouched on --dry-run", async () => {
+    const file = await ledgerFile();
+    const statement = await csvFile(CHEQUE_CSV);
+    const before = await readFile(file, "utf8");
+    const commands = [
+      addArgs(file, "--dry-run"),
+      ["add", "spouse-expense", "--ledger", file, "--amount", "10", "--category", "groceries", "--description", "x", "--dry-run"],
+      ["import", statement, "--account", "cheque", "--ledger", file, "--dry-run"],
+      ["reconcile", "2027-01", "--settle", "--settlement", "settlement", "--ledger", file, "--dry-run"],
+      ["config", "rule", "add", "--match", "SHOP", "--kind", "expense", "--category", "groceries", "--split", "solo", "--ledger", file, "--dry-run"],
+      ["config", "budget", "2027-02", "--copy-from", "2027-01", "--ledger", file, "--dry-run"],
+      ["config", "account", "cheque", "--suffix", "1111", "--ledger", file, "--dry-run"],
+      ["add", "valuation", "retirement_fund", "--value", "870000", "--ledger", file, "--dry-run"],
+    ];
+    for (const args of commands) {
+      const result = await run(args);
+      assert.equal(result.code, 0, `${args.join(" ")}\n${result.stderr}`);
+      assert.match(result.stdout, /Dry run: nothing saved/, args.join(" "));
+    }
+    assert.equal(await readFile(file, "utf8"), before);
+  });
+
+  it("save without asking when there is no terminal", async () => {
+    const file = await ledgerFile();
+    const result = await run(addArgs(file));
+    assert.equal(result.code, 0, result.stderr);
+    const added = (await loadLedger(file)).transactions.at(-1)!;
+    assert.equal(added.amount_cents, -25_050);
+    assert.equal(added.budget_period, "2027-01");
+    assert.equal(added.split, "shared");
+    assert.match(added.id, /^m-[0-9a-f]{8}$/);
+  });
+
+  it("ask before saving in a terminal, and respect a no", async () => {
+    const file = await ledgerFile();
+    const before = await readFile(file, "utf8");
+    const result = await run(addArgs(file), { steps: [{ expect: /Save to/, answer: false }] });
+    assert.match(result.stdout, /Nothing saved/);
+    assert.equal(await readFile(file, "utf8"), before);
+    await run(addArgs(file), { steps: [{ expect: /Save to/, answer: true }] });
+    assert.notEqual(await readFile(file, "utf8"), before);
+  });
+
+  it("skip the question with --yes", async () => {
+    const file = await ledgerFile();
+    const result = await run(addArgs(file, "--yes"), { steps: [] });
+    assert.equal(result.code, 0, result.stderr);
+  });
+
+  it("send messages to stderr with --json so stdout parses", async () => {
+    const file = await ledgerFile();
+    const result = await run(addArgs(file, "--json"));
+    assert.equal((JSON.parse(result.stdout) as { kind: string }).kind, "expense");
+    assert.match(result.stderr, /Saved/);
+  });
+});
+
+describe("add", () => {
+  it("adds a refund, a spouse expense, an outgoing settlement and a transfer with the right signs", async () => {
+    const file = await ledgerFile();
+    const base = ["--ledger", file, "--date", "2026-12-28", "--description", "test"];
+    const runs = [
+      ["add", "expense", "--amount", "20", "--category", "groceries", "--split", "shared", "--refund", ...base],
+      ["add", "settlement", "--amount", "100", "--outgoing", ...base],
+      ["add", "transfer", "--amount", "1000", "--counterparty", "mm_home", ...base],
+      ["add", "income", "--amount", "50", "--category", "salary", "--period", "2027-02", ...base],
+      ["add", "spouse-expense", "--amount", "300", "--category", "pharmacy", ...base],
+    ];
+    for (const args of runs) assert.equal((await run(args)).code, 0, args.join(" "));
+    const ledger = await loadLedger(file);
+    const added = ledger.transactions.slice(-4);
+    assert.deepEqual(
+      added.map((transaction) => [transaction.kind, transaction.amount_cents, transaction.budget_period]),
+      [
+        ["expense", 2_000, "2027-01"],
+        ["settlement", -10_000, "2027-01"],
+        ["transfer", -100_000, "2027-01"],
+        ["income", 5_000, "2027-02"],
+      ],
+    );
+    const transfer = added[2]!;
+    assert.equal(transfer.counterparty_account_id, "mm_home");
+    assert.equal(transfer.transfer_group_id, `tg-${transfer.id}`);
+    const spouse = ledger.spouse_expenses.at(-1)!;
+    assert.deepEqual([spouse.amount_cents, spouse.budget_period, spouse.category], [30_000, "2027-01", "pharmacy"]);
+  });
+
+  it("asks for missing details in a terminal", async () => {
+    const file = await ledgerFile();
+    const result = await run(["add", "expense", "--ledger", file], {
+      steps: [
+        { expect: /Amount/, answer: "99.90" },
+        { expect: /Date/, answer: "" },
+        { expect: /Description/, answer: "PARKING GARAGE" },
+        { expect: /Category/, answer: "parking" },
+        { expect: /Split/, answer: "solo" },
+        { expect: /Account/, answer: "credit_card" },
+        { expect: /Save to/, answer: true },
+      ],
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const added = (await loadLedger(file)).transactions.at(-1)!;
+    assert.deepEqual(
+      [added.amount_cents, added.posted_date, added.category, added.account_id],
+      [-9_990, "2027-01-08", "parking", "credit_card"],
+    );
+  });
+
+  it("rejects unknown categories, missing flags and bad amounts", async () => {
+    const file = await ledgerFile();
+    const base = ["--ledger", file, "--description", "x", "--split", "solo"];
+    const unknown = await run(["add", "expense", "--amount", "5", "--category", "yachts", ...base]);
+    assert.equal(unknown.code, 2);
+    assert.match(unknown.stderr, /Unknown category "yachts"/);
+    const missing = await run(["add", "expense", "--ledger", file]);
+    assert.equal(missing.code, 2);
+    assert.match(missing.stderr, /missing --amount, --description, --category, --split/);
+    assert.equal((await run(["add", "expense", "--amount", "-5", "--category", "petrol", ...base])).code, 2);
+    assert.equal((await run(["add", "lottery", "--ledger", file])).code, 2);
+  });
+
+  it("adds a valuation, refusing a second one on the same date", async () => {
+    const file = await ledgerFile();
+    const args = ["add", "valuation", "retirement_fund", "--value", "870000", "--date", "2027-03-31", "--ledger", file];
+    assert.equal((await run(args)).code, 0);
+    const holding = (await loadLedger(file)).external_holdings[0]!;
+    assert.deepEqual(holding.valuations.at(-1), { date: "2027-03-31", value_cents: 87_000_000 });
+    assert.equal((await run(args)).code, 2);
+  });
+});
+
+describe("import", () => {
+  /** importLedger without the spouse rule, so that row needs classifying. */
+  const ledgerWithoutSpouseRule = () => {
+    const ledger = importLedger();
+    ledger.settings.categorization_rules = ledger.settings.categorization_rules.filter((rule) => rule.kind !== "settlement");
+    return ledger;
+  };
+
+  it("classifies unmatched rows, learns a rule and confirms same-day repeats", async () => {
+    const file = await ledgerFile(ledgerWithoutSpouseRule());
+    const statement = await csvFile(CHEQUE_CSV);
+    const result = await run(["import", statement, "--account", "cheque", "--ledger", file], {
+      steps: [
+        { expect: /Kind/, answer: "settlement" },
+        { expect: /Save a rule/, answer: true },
+        { expect: /Match text/, answer: "" }, // accept the suggestion
+        { expect: /Same-day repeat[\s\S]*KARATE[\s\S]*Keep both/, answer: false },
+        { expect: /Kind/, answer: "skip" }, // the VODACOM debit order
+        { expect: /Save to/, answer: true },
+      ],
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Repeats skipped\s+1/);
+    assert.match(result.stdout, /Skipped by you\s+1/);
+    assert.match(result.stdout, /Add rule "JANELLE BOLTON" → settlement/);
+
+    const ledger = await loadLedger(file);
+    assert.deepEqual(ledger.settings.categorization_rules.at(-1), {
+      match: "JANELLE BOLTON",
+      kind: "settlement",
+      direction: "in",
+    });
+    assert.equal(ledger.transactions.filter((t) => t.description_raw.includes("KARATE")).length, 1);
+    assert.equal(ledger.transactions.filter((t) => t.kind === "settlement").length, 1);
+    assert.ok(!ledger.transactions.some((t) => t.description_raw.includes("VODACOM")));
+
+    // The learned rule now classifies the spouse row. Skipped rows are asked about again.
+    const again = await run(["import", statement, "--account", "cheque", "--ledger", file], {
+      steps: [
+        { expect: /Same-day repeat/, answer: false },
+        { expect: /Kind/, answer: "skip" },
+      ],
+    });
+    assert.match(again.stdout, /Already in the ledger\s+8/);
+    assert.match(again.stdout, /Nothing new to save/);
+  });
+
+  it("reports unmatched rows and keeps repeats without a terminal", async () => {
+    const file = await ledgerFile(ledgerWithoutSpouseRule());
+    const result = await run(["import", await csvFile(CHEQUE_CSV), "--account", "cheque", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Unclassified \(not imported\)\s+2/);
+    assert.match(result.stdout, /JANELLE BOLTON/);
+    assert.match(result.stdout, /awaiting import/);
+    const ledger = await loadLedger(file);
+    assert.equal(ledger.transactions.filter((t) => t.description_raw.includes("KARATE")).length, 2);
+  });
+
+  it("returns the summary as JSON", async () => {
+    const file = await ledgerFile(importLedger());
+    const result = await run(["import", await csvFile(CHEQUE_CSV), "--account", "cheque", "--ledger", file, "--json"]);
+    const parsed = JSON.parse(result.stdout) as { summary: { imported: number }; transaction_ids: string[] };
+    assert.equal(parsed.summary.imported, 9);
+    assert.equal(parsed.transaction_ids.length, 9);
+  });
+
+  it("refuses a statement for another account", async () => {
+    const file = await ledgerFile(importLedger());
+    const result = await run(["import", await csvFile(CHEQUE_CSV), "--account", "credit_card", "--ledger", file]);
+    assert.equal(result.code, 1);
+  });
+
+  it("needs a file and an account", async () => {
+    const file = await ledgerFile(importLedger());
+    assert.equal((await run(["import", "--ledger", file])).code, 2);
+    assert.equal((await run(["import", "x.csv", "--ledger", file])).code, 2);
+    assert.equal((await run(["import", "x.csv", "--account", "savings_pot", "--ledger", file])).code, 2);
+  });
+});
+
+describe("reconcile", () => {
+  it("shows the delta and the settlements to choose from", async () => {
+    const result = await run(["reconcile", "--ledger", await ledgerFile()]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Reconciliation 2027-01/); // earliest unsettled period
+    assert.match(result.stdout, /Your spouse owes you R676\.00/);
+    assert.match(result.stdout, /1 {2}2027-01-20 {2}R500\.00/);
+  });
+
+  it("settles a period and carries the balance into the next one", async () => {
+    const file = await ledgerFile();
+    const settled = await run(["reconcile", "2027-01", "--settle", "--settlement", "settlement", "--yes", "--ledger", file]);
+    assert.equal(settled.code, 0, settled.stderr);
+    assert.match(settled.stdout, /R176\.00 carried into 2027-02/);
+    const snapshot = (await loadLedger(file)).reconciliations[0]!;
+    assert.equal(snapshot.status, "settled");
+    assert.equal(snapshot.carried_forward_cents, 17_600);
+    assert.equal(snapshot.finalized_at, new Date(2027, 0, 8, 12).toISOString());
+
+    const next = await run(["reconcile", "2027-02", "--json", "--ledger", file]);
+    const { reconciliation } = JSON.parse(next.stdout) as { reconciliation: { brought_forward_cents: number; delta_cents: number } };
+    assert.equal(reconciliation.brought_forward_cents, 17_600);
+    assert.equal(reconciliation.delta_cents, 17_600);
+
+    const twice = await run(["reconcile", "2027-01", "--settle", "--no-payment", "--yes", "--ledger", file]);
+    assert.equal(twice.code, 1);
+    assert.match(twice.stderr, /already settled/);
+  });
+
+  it("lets you pick settlements in a terminal", async () => {
+    const file = await ledgerFile();
+    const result = await run(["reconcile", "2027-01", "--settle", "--ledger", file], {
+      steps: [
+        { expect: /Which payments/, answer: ["settlement"] },
+        { expect: /Save to/, answer: true },
+      ],
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal((await loadLedger(file)).reconciliations[0]?.settled_cents, 50_000);
+  });
+
+  it("needs explicit settlements without a terminal", async () => {
+    const file = await ledgerFile();
+    const result = await run(["reconcile", "2027-01", "--settle", "--yes", "--ledger", file]);
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /--no-payment/);
+    const settled = await run(["reconcile", "2027-01", "--settle", "--no-payment", "--ledger", file]);
+    assert.equal(settled.code, 0);
+    assert.equal((await loadLedger(file)).reconciliations[0]?.carried_forward_cents, 67_600);
+  });
+});
+
+describe("trends", () => {
+  it("returns calendar and Mar–Feb years, holdings and unpaired transfers as JSON", async () => {
+    const result = await run(["trends", "2027", "--json", "--ledger", await ledgerFile()]);
+    assert.equal(result.code, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout) as {
+      calendar_year: { years: { year: string }[] };
+      mar_feb_year: { years: { year: string; first_period: string }[] };
+      holdings: { holdings: { locked: boolean; liquid: boolean }[] };
+      unpaired_transfers: { status: string }[];
+    };
+    assert.deepEqual(parsed.calendar_year.years.map((year) => year.year), ["2027"]);
+    assert.deepEqual(parsed.mar_feb_year.years.map((year) => [year.year, year.first_period]), [["2027", "2026-03"]]);
+    assert.deepEqual(parsed.holdings.holdings.map((h) => [h.locked, h.liquid]), [[true, false]]);
+    assert.deepEqual(parsed.unpaired_transfers.map((group) => group.status), ["awaiting_import", "awaiting_import"]);
+  });
+
+  it("renders tables", async () => {
+    const result = await run(["trends", "--ledger", await ledgerFile()]);
+    for (const text of ["Calendar year 2027", "Mar–Feb year 2027", "External holdings", "Net liquid", "Unpaired transfers"]) {
+      assert.ok(result.stdout.includes(text), `missing "${text}"`);
+    }
+  });
+
+  it("rejects a malformed year", async () => {
+    assert.equal((await run(["trends", "27", "--ledger", await ledgerFile()])).code, 2);
+  });
+});
+
+describe("config", () => {
+  it("shows settings", async () => {
+    const result = await run(["config", "--ledger", await ledgerFile()]);
+    for (const text of ["Accounts", "Pay schedules", "Monthly salary", "Categories", "Categorization rules"]) {
+      assert.ok(result.stdout.includes(text), `missing "${text}"`);
+    }
+  });
+
+  it("adds, moves and removes rules", async () => {
+    const file = await ledgerFile();
+    const config = (...args: string[]) => run(["config", "rule", ...args, "--ledger", file]);
+    assert.equal((await config("add", "--match", "FRESH MART", "--kind", "expense", "--category", "groceries", "--split", "shared")).code, 0);
+    assert.equal((await config("add", "--match", "SALARY CO", "--kind", "income", "--category", "salary", "--direction", "in")).code, 0);
+    assert.equal((await config("move", "2", "1")).code, 0);
+    let rules = (await loadLedger(file)).settings.categorization_rules;
+    assert.deepEqual(rules.map((rule) => rule.match), ["SALARY CO", "FRESH MART"]);
+    assert.equal((await config("remove", "1")).code, 0);
+    rules = (await loadLedger(file)).settings.categorization_rules;
+    assert.deepEqual(rules.map((rule) => rule.match), ["FRESH MART"]);
+    assert.equal((await config("remove", "5")).code, 2);
+  });
+
+  it("refuses a rule the schema forbids", async () => {
+    const file = await ledgerFile();
+    const result = await run(["config", "rule", "add", "--match", "X", "--kind", "expense", "--ledger", file]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /failed validation/);
+  });
+
+  it("edits accounts", async () => {
+    const file = await ledgerFile();
+    const result = await run(["config", "account", "mm_home", "--suffix", "4444", "--savings", "no", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    const account = (await loadLedger(file)).accounts.find((candidate) => candidate.id === "mm_home")!;
+    assert.deepEqual([account.number_suffix, account.counts_toward_savings], ["4444", false]);
+    assert.equal((await run(["config", "account", "mm_home", "--suffix", "12", "--ledger", file])).code, 2);
+  });
+
+  it("adds and ends pay schedules, rejecting overlaps", async () => {
+    const file = await ledgerFile();
+    const overlap = await run(["config", "schedule", "add", "--source", "Bonus", "--payday-day", "15", "--from", "2027-01-01", "--ledger", file]);
+    assert.equal(overlap.code, 1);
+    assert.match(overlap.stderr, /overlaps/);
+    assert.equal((await run(["config", "schedule", "end", "2", "--until", "2027-06-30", "--ledger", file])).code, 0);
+    assert.equal(
+      (await run(["config", "schedule", "add", "--source", "New job", "--payday-day", "20", "--from", "2027-07-01", "--ledger", file])).code,
+      0,
+    );
+    const schedules = (await loadLedger(file)).settings.pay_schedules;
+    assert.deepEqual(schedules.map((schedule) => schedule.source), ["Contractor payouts", "Monthly salary", "New job"]);
+  });
+
+  it("sets a budget, copying the previous one", async () => {
+    const file = await ledgerFile();
+    const result = await run([
+      "config", "budget", "2027-02", "--copy-from", "2027-01", "--target", "12000", "--limit", "petrol=1500", "--limit", "parking=none", "--ledger", file,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    const budget = (await loadLedger(file)).budget_periods.find((period) => period.id === "2027-02")!;
+    assert.equal(budget.savings_target_cents, 1_200_000);
+    assert.deepEqual(budget.category_limits, { groceries: 300_000, petrol: 150_000, solo_fixed: 50_000 });
+  });
+
+  it("adds categories and holidays", async () => {
+    const file = await ledgerFile();
+    assert.equal((await run(["config", "category", "add", "diy", "--name", "DIY", "--pillar", "variable", "--ledger", file])).code, 0);
+    assert.equal((await run(["config", "holiday", "add", "2027-05-29", "--ledger", file])).code, 0);
+    const ledger = await loadLedger(file);
+    assert.ok(ledger.categories.some((category) => category.id === "diy"));
+    assert.deepEqual(ledger.settings.extra_public_holidays, ["2027-05-29"]);
+    assert.equal((await run(["config", "category", "add", "Bad Id", "--name", "x", "--pillar", "fixed", "--ledger", file])).code, 2);
+  });
+});
+
+describe("process smoke test", () => {
+  const exec = promisify(execFile);
+  const cli = path.resolve(import.meta.dirname, "../src/cli.ts");
+
+  it("runs as a real process", async () => {
+    const { stdout } = await exec(process.execPath, [cli, "--version"]);
+    assert.match(stdout.trim(), /^\d+\.\d+\.\d+$/);
+    const file = await ledgerFile();
+    const status = await exec(process.execPath, [cli, "status", "2027-01", "--json", "--ledger", file]);
+    assert.equal((JSON.parse(status.stdout) as { period_id: string }).period_id, "2027-01");
+  });
+
+  it("exits non-zero on errors", async () => {
+    await assert.rejects(exec(process.execPath, [cli, "bogus"]), (error: { code?: number }) => error.code === 2);
+  });
+});
