@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createLedger } from "../src/ledger.ts";
-import type { Ledger, PaySchedule, Transaction } from "../src/types.ts";
+import type { CategorizationRule, Ledger, PaySchedule, Transaction } from "../src/types.ts";
 
 const FIXTURE_URL = new URL("./fixtures/valid-ledger.json", import.meta.url);
 
@@ -378,5 +378,70 @@ export function engineLedger(): Ledger {
       { date: "2026-12-31", value_cents: 86_000_000 },
     ],
   });
+  return ledger;
+}
+
+// Made-up statements in the real Standard Bank export layouts.
+export const CHEQUE_CSV = [
+  "0,999,BRANCH,0,,TEST BRANCH,0,0",
+  ",123451111,ACC-NO,0,,,0,0",
+  ",0,OPEN,10000,OPEN BALANCE,,0,0",
+  "HIST,20261102,,1300,IB PAYMENT FROM,JANELLE BOLTON,00379,0",
+  "HIST,20261102,,-5500,INSURANCE PREMIUM,OLDMUTCOL    12345678901234567,00381,0",
+  "HIST,20261103,,-4000,IB TRANSFER TO,*****9992222   19H39 *****2222,00378,0",
+  "HIST,20261103,##,-1.6,FEE: ELECTRICITY PURCHASE,,01931,0",
+  "HIST,20261104,,-500,AUTOBANK CASH WITHDRAWAL AT,12345678 2026-11-03T10:22:33 1234*2222,00499,0",
+  "HIST,20261127,,-200,IB PAYMENT TO,SAMURAI CLAREMONT KARATE,00377,0",
+  "HIST,20261127,,-200,IB PAYMENT TO,SAMURAI CLAREMONT KARATE,00377,0",
+  "HIST,20261130,,25000,PAYSHAP PAYMENT FROM,Deel Inc payment,00379,0",
+  "HIST,20261201,,-3000,IB Transfer to,*****9993333   08H31 *****2222,00378,0",
+  "HIST,20261202,,-1104,DEBIT TRANSFER,VODACOM 0821234567 I1234567,1930,0",
+  ",0,CLOSE,21794.4,CLOSE BALANCE,,0,0",
+].join("\n");
+
+export const CARD_CSV = [
+  "0,7505,BRANCH,0,,CARD DIVISION,0,0",
+  ",4000000000002222,ACC-NO,0,,,0,0",
+  ",0,OPEN,-1000.00,OPEN BALANCE,,0,0",
+  "HIST,20261102,,-24.00,'+#CARD FEE,'+#CARD FEE,D,0",
+  "HIST,20261103,,-295.80,WOOLWORTHS               CAPE,WOOLWORTHS               CAPE,D,0",
+  "HIST,20261104,,4000.00,FUND TRANSFERS           MARSH,FUND TRANSFERS           MARSH,C,0",
+  "HIST,20261105,,-50.00,#INTERNATIONAL TXN FEE,#INTERNATIONAL TXN FEE,D,0",
+  "HIST,20261106,,80.80,DL*Uber Eats             Parkt,DL*Uber Eats             Parkt,C,0",
+  "HIST,20261203,,-106.80,OUTS AUTH Vida E Caffe Mo,OUTS AUTH Vida E Caffe Mo,D,0",
+  ",0,CLOSE,2604.20,CLOSE BALANCE,,0,0",
+].join("\n");
+
+export const RULES: CategorizationRule[] = [
+  { match: "JANELLE BOLTON", kind: "settlement", direction: "in" },
+  { match: "OLDMUTCOL", kind: "savings", category: "retirement", direction: "out" },
+  { match: "IB TRANSFER", kind: "transfer" },
+  { match: "FUND TRANSFERS", kind: "transfer", direction: "in" },
+  { match: "KARATE", kind: "expense", category: "solo_fixed", split: "solo" },
+  { match: "CASH WITHDRAWAL", kind: "expense", category: "groceries", split: "shared" },
+  { match: "WOOLWORTHS", kind: "expense", category: "groceries", split: "shared" },
+  { match: "DEEL INC", kind: "income", category: "salary", direction: "in" },
+];
+
+const SUFFIXES: Partial<Record<string, string>> = {
+  cheque: "1111",
+  credit_card: "2222",
+  mm_general: "3333",
+  mm_home: "4444",
+  notice_education: "5555",
+};
+
+/** A fresh ledger with fake account suffixes and the import rules. */
+export function importLedger(): Ledger {
+  const ledger = createLedger({ openingDate: "2026-10-01" });
+  for (const account of ledger.accounts) {
+    const suffix = SUFFIXES[account.id];
+    if (suffix !== undefined) account.number_suffix = suffix;
+  }
+  ledger.settings.pay_schedules = [
+    { source: "Deel Inc", payday_day: 31, effective_from: "2025-01-01", effective_until: "2026-11-30" },
+    { source: "Salary", payday_day: 25, effective_from: "2026-12-01" },
+  ];
+  ledger.settings.categorization_rules = structuredClone(RULES);
   return ledger;
 }

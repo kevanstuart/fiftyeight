@@ -2,7 +2,7 @@
 `fiftyeight` is a zero-dependency TypeScript CLI tool for personal budgeting, 58/42 spouse cost reconciliation, savings/debt/annual trend reporting, and Standard Bank South Africa CSV statement imports.
 
 ## System Architecture & Constraints
-- **Runtime & Stack:** Node.js (latest LTS), TypeScript (`strict: true`).
+- **Runtime & Stack:** Node.js ≥ 24.2 (for `import.meta.main`), TypeScript (`strict: true`).
 - **Dependencies:** Use Node built-ins (`node:fs/promises`, `node:path`, `node:crypto`, `node:test`, `node:assert/strict`) and native runtime APIs first. Add zero third-party runtime dependencies unless strictly justified. Dev dependencies are `typescript`, `@types/node` and `ajv`; Ajv is used only in tests to cross-check the built-in validator and must never be imported from `src/`.
 - **Data Storage:** Local JSON ledger (`budget-ledger.json`, gitignored) validated against `schemas/budget-ledger.schema.json` by the built-in `src/schema-validator.ts`, which supports only the keywords the schema uses and refuses to compile anything else. Extend the validator (and its Ajv cross-check tests) before using a new keyword. Cross-record rules (unique ids, references, transfer pairing, dedupe uniqueness) live in `checkLedgerRules` in `src/ledger.ts`. Keep `src/types.ts` in sync with the schema.
 - **Currency & Context:** South African Rand (`ZAR` / `R`), stored as integer cents. Support South African financial concepts (SA public holidays; trends by calendar year and by Mar–Feb year, named for the year it ends in). Tax itself is out of scope: salary arrives net of PAYE.
@@ -40,7 +40,7 @@
 - **Cleaning for rule matching:** rules match the cleaned `txType + description` (once when identical): drop ISO timestamps, `19H39`/`08:31` times, masks (`*****2222`, `1234*2222`) and the `'+` before `#`, collapse spaces, upper-case. `DEBIT TRANSFER` rows are debit orders, not transfers.
 - **Dates:** `transaction_date` comes from an embedded ISO timestamp (ATM withdrawals: `2026-11-03T10:22:33`) when it is not after `posted_date`. `IB TRANSFER` rows carry only a time.
 - **Dedupe:** a SHA-256 hash of the JSON array `[posted_date, flag, amountCents, txType, description, code]`, with text fields only whitespace-normalized (embedded dates and times are kept). Store it as `dedupe_hash` with a `dedupe_occurrence` counter; imported ids are `sb-<first 16 hex>-<occurrence>`. Rows already in the ledger are skipped silently; identical rows within one statement (e.g. two R200 karate payments on the same day, same code) are confirmed with the user rather than dropped.
-- **Classification:** `##` rows and `#` card fees are always `fee` / `bank_fees`; then `settings.categorization_rules` apply in order (case-insensitive text match, optional `direction: in|out`, optional `counterparty_account_id`). Personal payee names (spouse, providers) belong in the ledger's rules, not in source code. Unmatched rows go to a callback (the Phase 5 prompt) or are reported as unclassified. Transfers pair with an opposite leg in another account within ±3 days (the card can post a day before the cheque account).
+- **Classification:** `##` rows and `#` card fees are always `fee` / `bank_fees`; then `settings.categorization_rules` apply in order (case-insensitive text match, optional `direction: in|out`, optional `counterparty_account_id`). Personal payee names (spouse, providers) belong in the ledger's rules, not in source code. Unmatched rows go to a callback (the CLI prompt, which can also save a new rule) or are reported as unclassified. Transfers pair with an opposite leg in another account within ±3 days (the card can post a day before the cheque account).
 
 ## Implementation Plan (Phased)
 1. **Phase 1 — Scaffold, Schema & Ledger:** Set up `package.json` (`fiftyeight` bin), `tsconfig.json`, `schemas/budget-ledger.schema.json`, `src/types.ts`, atomic JSON persistence (`src/ledger.ts`), and unit tests.
@@ -53,4 +53,13 @@
 - `npm run build` - Compile TypeScript to `dist/`
 - `npm run typecheck` - Type-check `src/` and `test/` without emitting
 - `npm test` - Run tests via `node --test` directly on the `.ts` files (Node's built-in type stripping; import local files with `.ts` extensions)
-- `npm start` - Run the `fiftyeight` CLI entrypoint
+- `npm start -- <command>` - Run the built CLI (`dist/cli.js`); `npm run dev -- <command>` runs `src/cli.ts` without building
+
+## CLI
+- Commands: `init`, `status [period]`, `reconcile [period] [--settle]`, `import <file> --account <id>`, `add <kind>`, `trends [year]`, `config [section]`; `fiftyeight help <command>` documents each.
+- Ledger path: `--ledger`, then `FIFTYEIGHT_LEDGER`, then `./budget-ledger.json` in the working directory.
+- Global flags: `--period`, `--json` (results on stdout, messages on stderr), `--dry-run` (validate and show changes, never write), `--yes` (no prompts), `--no-color` / `NO_COLOR`.
+- Every write validates the whole ledger, lists the changes, asks `Save? [y/N]` in a terminal, then saves atomically. Without a terminal, or with `--yes`, prompts take safe defaults (unmatched import rows stay unclassified, same-day repeats are kept) and saves go ahead; `reconcile --settle` still requires `--settlement <id>` or `--no-payment`.
+- Exit codes: 0 success, 1 error, 2 bad usage. `FIFTYEIGHT_DEBUG=1` prints stack traces.
+- Amounts print as `R1,234.56`; input accepts `1234.56`, `R1,234.56` or `R 1 234.56`, always positive (the kind or `--refund` / `--outgoing` / `--direction` sets the sign).
+- `src/cli.ts` takes all input and output through `CliIo`, so tests run commands in-process with a scripted `Prompter`; `src/ui.ts` render functions return strings.

@@ -119,7 +119,7 @@ export function listUnassignedSettlements(ledger: Ledger): Transaction[] {
 }
 
 /** Periods with shared activity, in order. */
-function periodsWithSharedActivity(ledger: Ledger): PeriodId[] {
+export function periodsWithSharedActivity(ledger: Ledger): PeriodId[] {
   const periods = new Set<PeriodId>();
   for (const transaction of ledger.transactions) {
     if (transaction.kind === "expense" && transaction.split === "shared") periods.add(transaction.budget_period);
