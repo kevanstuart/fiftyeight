@@ -486,6 +486,9 @@ export interface ImportSummary {
   opening_balance_cents?: Cents;
   closing_balance_cents?: Cents;
   balance_checked: boolean;
+  /** Earliest and latest posted dates of the statement's settled rows. */
+  first_posted_date?: IsoDate;
+  last_posted_date?: IsoDate;
   /** Settled rows in the statement (excludes pending). */
   rows: number;
   imported: number;
@@ -506,6 +509,12 @@ export interface ImportResult {
   /** Existing ledger transactions changed by this import (transfer legs that were paired). */
   updated_transactions: Transaction[];
   summary: ImportSummary;
+}
+
+function postedDateRange(rows: readonly StatementRow[]): Pick<ImportSummary, "first_posted_date" | "last_posted_date"> {
+  if (rows.length === 0) return {};
+  const dates = rows.map((row) => row.posted_date).sort();
+  return { first_posted_date: dates[0]!, last_posted_date: dates.at(-1)! };
 }
 
 /** Transfer legs within this many days of each other (either way) can pair. */
@@ -550,6 +559,7 @@ export async function importStatement(text: string, ledger: Ledger, options: Imp
     ...(statement.opening_balance_cents !== undefined && { opening_balance_cents: statement.opening_balance_cents }),
     ...(statement.closing_balance_cents !== undefined && { closing_balance_cents: statement.closing_balance_cents }),
     balance_checked: statement.balance_checked,
+    ...postedDateRange(statement.rows),
     rows: statement.rows.length,
     imported: 0,
     already_imported: 0,
