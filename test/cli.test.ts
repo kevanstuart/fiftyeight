@@ -11,7 +11,7 @@ import { loadLedger, saveLedger } from "../src/ledger.ts";
 import type { Ledger } from "../src/types.ts";
 import { matchChoice } from "../src/ui.ts";
 import type { Choice, Prompter } from "../src/ui.ts";
-import { CHEQUE_CSV, engineLedger, importLedger } from "./helpers.ts";
+import { CARD_CSV, CHEQUE_CSV, engineLedger, importLedger } from "./helpers.ts";
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -405,6 +405,7 @@ describe("import", () => {
         { expect: /Match text/, answer: "" }, // accept the suggestion
         { expect: /Same-day repeat[\s\S]*KARATE[\s\S]*Keep both/, answer: false },
         { expect: /Kind/, answer: "skip" }, // the VODACOM debit order
+        { expect: /Set cheque's opening balance to R10,000\.00 on 2 Nov 2026\?/, answer: true },
         { expect: /Save to/, answer: true },
       ],
     });
@@ -412,6 +413,8 @@ describe("import", () => {
     assert.match(result.stdout, /Repeats skipped\s+1/);
     assert.match(result.stdout, /Skipped by you\s+1/);
     assert.match(result.stdout, /Add rule "JANELLE BOLTON" → settlement/);
+    assert.match(result.stdout, /Set cheque opening balance to R10,000\.00 on 2026-11-02/);
+    assert.match(result.stdout, /Balance differs[\s\S]*the 2 row\(s\) left out of this import/);
 
     const ledger = await loadLedger(file);
     assert.deepEqual(ledger.settings.categorization_rules.at(-1), {
@@ -451,6 +454,122 @@ describe("import", () => {
     const parsed = JSON.parse(result.stdout) as { summary: { imported: number }; transaction_ids: string[] };
     assert.equal(parsed.summary.imported, 9);
     assert.equal(parsed.transaction_ids.length, 9);
+  });
+
+  /** A cheque statement with the given opening balance and rows; the closing balance is worked out. */
+  const chequeStatement = (openRand: number, rows: [date: string, amountRand: number, txType: string, description: string][]) =>
+    [
+      ",123451111,ACC-NO,0,,,0,0",
+      `,0,OPEN,${openRand},OPEN BALANCE,,0,0`,
+      ...rows.map(([date, amount, txType, description], i) => `HIST,${date},,${amount},${txType},${description},${100 + i},0`),
+      `,0,CLOSE,${rows.reduce((sum, [, amount]) => sum + amount, openRand)},CLOSE BALANCE,,0,0`,
+    ].join("\n");
+  const SALARY = "PAYSHAP PAYMENT FROM";
+  const NOVEMBER = chequeStatement(9000, [["20261102", 1000, SALARY, "Deel Inc payment"]]);
+  const DECEMBER = chequeStatement(10000, [["20261201", -200, "IB PAYMENT TO", "SAMURAI CLAREMONT KARATE"]]);
+  const JANUARY = chequeStatement(12000, [["20270104", -200, "IB PAYMENT TO", "SAMURAI CLAREMONT KARATE"]]);
+
+  type ImportJson = {
+    opening_balance: { cents: number; date: string } | null;
+    balance_check: { matches: boolean; explained_by_left_out: boolean; closing: { difference_cents: number } } | null;
+  };
+  const importJson = async (file: string, text: string, account = "cheque") => {
+    const result = await run(["import", await csvFile(text), "--account", account, "--ledger", file, "--json"]);
+    assert.equal(result.code, 0, result.stderr);
+    return { ...(JSON.parse(result.stdout) as ImportJson), stderr: result.stderr };
+  };
+  const cheque = async (file: string) => (await loadLedger(file)).accounts.find((account) => account.id === "cheque")!;
+
+  it("takes the opening balance from the first statement and checks the closing balance", async () => {
+    const file = await ledgerFile(importLedger());
+    const first = await importJson(file, NOVEMBER);
+    assert.deepEqual(first.opening_balance, { cents: 900_000, date: "2026-11-02" });
+    assert.equal(first.balance_check?.matches, true);
+    assert.deepEqual([(await cheque(file)).opening_balance_cents, (await cheque(file)).opening_date], [900_000, "2026-11-02"]);
+
+    // A later statement leaves the opening alone and still matches.
+    const second = await importJson(file, DECEMBER);
+    assert.equal(second.opening_balance, null);
+    assert.equal(second.balance_check?.matches, true);
+
+    const text = await run(["import", await csvFile(DECEMBER), "--account", "cheque", "--ledger", file]);
+    assert.match(text.stdout, /Balance matches the statement: R9,800\.00 on 1 Dec 2026/);
+  });
+
+  it("explains a gap from rows left out of the import", async () => {
+    const result = await importJson(await ledgerFile(importLedger()), CHEQUE_CSV);
+    assert.equal(result.balance_check?.explained_by_left_out, true);
+    assert.equal(result.balance_check?.closing.difference_cents, 110_400); // the unmatched VODACOM debit order
+  });
+
+  it("flags a missing statement", async () => {
+    const file = await ledgerFile(importLedger());
+    await importJson(file, NOVEMBER);
+    const gap = await run(["import", await csvFile(JANUARY), "--account", "cheque", "--ledger", file]);
+    assert.equal(gap.code, 0, gap.stderr);
+    assert.match(gap.stdout, /already off when the statement starts: R10,000\.00 against R12,000\.00 on 4 Jan 2027/);
+  });
+
+  it("keeps a hand-set opening unless you choose to change it", async () => {
+    const ledger = importLedger();
+    ledger.accounts.find((account) => account.id === "cheque")!.opening_balance_cents = 123_400;
+    const file = await ledgerFile(ledger);
+    const unattended = await importJson(file, NOVEMBER);
+    assert.equal(unattended.opening_balance, null);
+    assert.equal((await cheque(file)).opening_balance_cents, 123_400);
+
+    const other = await ledgerFile(ledger);
+    const asked = await run(["import", await csvFile(NOVEMBER), "--account", "cheque", "--ledger", other], {
+      steps: [
+        { expect: /Change cheque's opening balance to R9,000\.00 on 2 Nov 2026\? It is R1,234\.00 on 1 Oct 2026 now/, answer: true },
+        { expect: /Save to/, answer: true },
+      ],
+    });
+    assert.equal(asked.code, 0, asked.stderr);
+    assert.equal((await cheque(other)).opening_balance_cents, 900_000);
+  });
+
+  it("moves the opening back for an older statement in a terminal", async () => {
+    const file = await ledgerFile(importLedger());
+    await importJson(file, DECEMBER); // opens at R10,000 on 1 Dec
+    const older = await run(["import", await csvFile(NOVEMBER), "--account", "cheque", "--ledger", file], {
+      steps: [
+        { expect: /starts before cheque's opening \(R10,000\.00 on 1 Dec 2026\)\. Move cheque's opening balance to R9,000\.00/, answer: true },
+        { expect: /Save to/, answer: true },
+      ],
+    });
+    assert.equal(older.code, 0, older.stderr);
+    assert.match(older.stdout, /Balance matches the statement/);
+    assert.deepEqual([(await cheque(file)).opening_balance_cents, (await cheque(file)).opening_date], [900_000, "2026-11-02"]);
+  });
+
+  it("leaves the opening alone for an older statement without a terminal, and says so", async () => {
+    const file = await ledgerFile(importLedger());
+    await importJson(file, DECEMBER);
+    const older = await importJson(file, NOVEMBER);
+    assert.equal(older.opening_balance, null);
+    assert.match(older.stderr, /Rows before 1 Dec 2026 don't count toward cheque's balance/);
+    assert.equal((await cheque(file)).opening_date, "2026-12-01");
+  });
+
+  it("keeps the card's debt in step with its opening balance", async () => {
+    const ledger = importLedger();
+    ledger.debts.push({
+      id: "card",
+      name: "Credit card",
+      type: "credit_card",
+      opening_balance_cents: 0,
+      interest_rate_bps: 2075,
+      min_payment_cents: 50_000,
+      account_id: "credit_card",
+    });
+    const file = await ledgerFile(ledger);
+    const result = await run(["import", await csvFile(CARD_CSV), "--account", "credit_card", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Set debt "Credit card" opening to R1,000\.00 owed/);
+    const saved = await loadLedger(file);
+    assert.equal(saved.accounts.find((account) => account.id === "credit_card")?.opening_balance_cents, -100_000);
+    assert.equal(saved.debts[0]?.opening_balance_cents, 100_000);
   });
 
   it("refuses a statement for another account", async () => {
@@ -583,6 +702,29 @@ describe("config", () => {
     const account = (await loadLedger(file)).accounts.find((candidate) => candidate.id === "mm_home")!;
     assert.deepEqual([account.number_suffix, account.counts_toward_savings], ["4444", false]);
     assert.equal((await run(["config", "account", "mm_home", "--suffix", "12", "--ledger", file])).code, 2);
+  });
+
+  it("sets an account's opening balance and date, and its linked debt", async () => {
+    const file = await ledgerFile();
+    const args = ["config", "account", "credit_card", "--opening-balance=-R1,234.50", "--opening-date", "2026-10-15"];
+    const result = await run([...args, "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Set credit_card opening balance to -R1,234\.50 on 2026-10-15/);
+    const saved = await loadLedger(file);
+    const card = saved.accounts.find((account) => account.id === "credit_card")!;
+    assert.deepEqual([card.opening_balance_cents, card.opening_date], [-123_450, "2026-10-15"]);
+    assert.equal(saved.debts[0]?.opening_balance_cents, 123_450);
+
+    // The date alone keeps the balance.
+    await run(["config", "account", "credit_card", "--opening-date", "2026-10-01", "--ledger", file]);
+    const moved = (await loadLedger(file)).accounts.find((account) => account.id === "credit_card")!;
+    assert.deepEqual([moved.opening_balance_cents, moved.opening_date], [-123_450, "2026-10-01"]);
+
+    assert.match((await run(["config", "--ledger", file])).stdout, /-R1,234\.50 {2}2026-10-01/);
+    assert.equal((await run(["config", "account", "cheque", "--opening-balance", "lots", "--ledger", file])).code, 2);
+    assert.equal((await run(["config", "account", "cheque", "--opening-date", "1 Oct", "--ledger", file])).code, 2);
+    // Without "=", a negative amount reads as an option.
+    assert.equal((await run(["config", "account", "cheque", "--opening-balance", "-5", "--ledger", file])).code, 2);
   });
 
   it("adds and ends pay schedules, rejecting overlaps", async () => {

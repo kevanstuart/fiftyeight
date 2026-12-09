@@ -8,9 +8,9 @@ import { randomBytes } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { analyseTransfers, getPeriodStatus } from "./budget-engine.ts";
+import { analyseTransfers, checkStatementBalance, getPeriodStatus, setAccountOpening } from "./budget-engine.ts";
 import { classifyRow, cleanDescription, importStatement, parseAmountCents } from "./csv-import.ts";
-import type { Classification, ImportOptions } from "./csv-import.ts";
+import type { Classification, ImportOptions, ImportSummary } from "./csv-import.ts";
 import { addMonths, isIsoDate, isPeriodId, toIsoDate, toPeriodId } from "./dates.ts";
 import { createLedger, LedgerNotFoundError, LedgerValidationError, loadLedger, saveLedger, validateLedger } from "./ledger.ts";
 import { PayScheduleGapError, resolveBudgetPeriod, resolveTransactionPeriod } from "./pay-cycle.ts";
@@ -22,7 +22,7 @@ import {
   ReconciliationAlreadySettledError,
 } from "./reconciliation.ts";
 import { holdingsReport, trendReport } from "./reporting.ts";
-import type { TransferGroup } from "./budget-engine.ts";
+import type { StatementBalanceCheck, TransferGroup } from "./budget-engine.ts";
 import {
   ACCOUNT_IDS,
   ACCOUNT_STATUSES,
@@ -48,6 +48,8 @@ import {
   createTerminalPrompter,
   describeRow,
   formatCents,
+  formatDate,
+  renderBalanceCheck,
   renderConfig,
   renderHoldings,
   renderImportSummary,
@@ -142,7 +144,12 @@ to the earliest period with shared costs that isn't settled.
 
 Imports a Standard Bank CSV. Interactively asks how to classify rows no rule
 matches (and offers to save a rule) and whether to keep same-day repeats.
-Without a terminal or with --yes, unmatched rows are reported and repeats kept.`,
+Without a terminal or with --yes, unmatched rows are reported and repeats kept.
+
+On an account's first import it offers to take the statement's opening
+balance (unattended only while the opening is still R0.00), and for a statement
+older than the opening it offers to move the opening back. Afterwards it checks
+the ledger balance against the statement's closing balance.`,
   add: `Usage: fiftyeight add <kind> [options]
 
 Kinds: expense, income, savings, fee, transfer, settlement, spouse-expense, valuation
@@ -175,11 +182,16 @@ transfers.`,
   config rule remove <n>
   config rule move <n> <to>
   config account <id> [--suffix 1234|none] [--savings yes|no] [--status active|dormant|closed] [--name <text>]
+                       [--opening-balance <R>] [--opening-date <date>]
   config schedule add --source <text> --payday-day <1-31> --from <date> [--until <date>]
   config schedule end <n> --until <date>
   config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--limit <category>=<R>|none]...
   config category add <id> --name <text> --pillar <pillar>
-  config holiday add <date>`,
+  config holiday add <date>
+
+An opening balance is signed as the statement shows it (negative when the card
+is owed); write a negative one as --opening-balance=-1234.50. Changing an
+account's opening also updates the opening of any debt linked to it.`,
 };
 
 // ---------------------------------------------------------------------------
@@ -210,6 +222,7 @@ const OPTIONS = {
   notes: { type: "string" },
   value: { type: "string" },
   "opening-date": { type: "string" },
+  "opening-balance": { type: "string" },
   match: { type: "string" },
   kind: { type: "string" },
   suffix: { type: "string" },
@@ -488,7 +501,10 @@ async function runInit(ctx: Context): Promise<void> {
   const openingDate = parseDate(ctx.str("opening-date") ?? ctx.today, "--opening-date");
   const ledger = createLedger({ openingDate });
   if (await commit(ctx, ledger, [`Create ${ctx.ledgerPath} with the default accounts and categories`])) {
-    ctx.info('Next: set opening balances in the file, then add pay schedules with "fiftyeight config schedule add".');
+    ctx.info(
+      'Next: add pay schedules with "fiftyeight config schedule add", then import statements; ' +
+        "each account's first import offers its opening balance.",
+    );
   }
 }
 
@@ -604,27 +620,123 @@ async function runImport(ctx: Context): Promise<void> {
   const unpaired = analyseTransfers(updated).filter(
     (group) => group.status !== "paired" && group.legs.some((leg) => newIds.has(leg.id)),
   );
+  if (!ctx.json) ctx.out(renderImportSummary(result.summary, unpaired, ctx.style));
+
+  const opening = await chooseOpening(ctx, ledger, accountId, result.summary);
+  const openingChanges: string[] = [];
+  if (opening !== undefined) {
+    openingChanges.push(...describeOpening(updated, accountId, opening.cents, opening.date));
+  }
+  const check = statementCheck(updated, accountId, result.summary);
   if (ctx.json) {
     printJson(ctx, {
       summary: result.summary,
       transaction_ids: [...newIds],
       rules_added: learned,
       unpaired_transfers: unpaired,
+      opening_balance: opening ?? null,
+      balance_check: check ?? null,
     });
-  } else {
-    ctx.out(renderImportSummary(result.summary, unpaired, ctx.style));
+  } else if (check !== undefined) {
+    ctx.out(renderBalanceCheck(check, leftOutCount(result.summary), ctx.style));
   }
 
-  if (result.transactions.length === 0 && learned.length === 0 && result.updated_transactions.length === 0) {
+  if (
+    result.transactions.length === 0 &&
+    learned.length === 0 &&
+    result.updated_transactions.length === 0 &&
+    openingChanges.length === 0
+  ) {
     ctx.info("Nothing new to save.");
     return;
   }
-  const changes = [`Add ${result.transactions.length} transaction(s) to ${accountId}`];
+  const changes: string[] = [];
+  if (result.transactions.length > 0) changes.push(`Add ${result.transactions.length} transaction(s) to ${accountId}`);
   if (result.updated_transactions.length > 0) {
     changes.push(`Pair ${result.updated_transactions.length} existing transfer leg(s)`);
   }
   for (const rule of learned) changes.push(`Add rule "${rule.match}" → ${rule.kind}${rule.category ? ` / ${rule.category}` : ""}`);
+  changes.push(...openingChanges);
   await commit(ctx, updated, changes);
+}
+
+/**
+ * Whether to take the statement's opening balance as the account's opening.
+ * On the account's first import it is offered (and taken unattended only while
+ * the opening is still R0.00); for a statement older than the opening date,
+ * moving the opening back is offered in a terminal only.
+ */
+async function chooseOpening(
+  ctx: Context,
+  ledger: Ledger,
+  accountId: AccountId,
+  summary: ImportSummary,
+): Promise<{ cents: Cents; date: IsoDate } | undefined> {
+  const account = ledger.accounts.find((candidate) => candidate.id === accountId)!;
+  const cents = summary.opening_balance_cents;
+  const date = summary.first_posted_date;
+  if (cents === undefined || date === undefined) return undefined;
+  if (cents === account.opening_balance_cents && date === account.opening_date) return undefined;
+  const proposal = `${accountId}'s opening balance to ${formatCents(cents)} on ${formatDate(date)}`;
+  const current = `${formatCents(account.opening_balance_cents)} on ${formatDate(account.opening_date)}`;
+
+  if (!ledger.transactions.some((transaction) => transaction.account_id === accountId)) {
+    const unset = account.opening_balance_cents === 0;
+    if (!ctx.interactive) return unset ? { cents, date } : undefined;
+    const question = unset ? `Set ${proposal}?` : `Change ${proposal}? It is ${current} now.`;
+    return (await ctx.prompter().confirm(`\n${question}`, unset)) ? { cents, date } : undefined;
+  }
+  if (date < account.opening_date) {
+    if (ctx.interactive) {
+      const question = `This statement starts before ${accountId}'s opening (${current}). Move ${proposal}?`;
+      if (await ctx.prompter().confirm(`\n${question}`, true)) return { cents, date };
+    }
+    ctx.info(
+      `Rows before ${formatDate(account.opening_date)} don't count toward ${accountId}'s balance. ` +
+        `Move the opening with "fiftyeight config account ${accountId} --opening-balance … --opening-date …".`,
+    );
+  }
+  return undefined;
+}
+
+/** Sets an account's opening (and its linked debts) on `ledger`, returning the change lines. */
+function describeOpening(ledger: Ledger, accountId: AccountId, cents: Cents, date: IsoDate): string[] {
+  const debts = setAccountOpening(ledger, accountId, cents, date);
+  return [
+    `Set ${accountId} opening balance to ${formatCents(cents)} on ${date}`,
+    ...debts.map((id) => {
+      const debt = ledger.debts.find((candidate) => candidate.id === id)!;
+      return `Set debt "${debt.name}" opening to ${formatCents(debt.opening_balance_cents)} owed`;
+    }),
+  ];
+}
+
+function leftOutRows(summary: ImportSummary) {
+  return [...summary.unclassified, ...summary.skipped, ...summary.duplicates_skipped];
+}
+
+function leftOutCount(summary: ImportSummary): number {
+  return leftOutRows(summary).length;
+}
+
+function statementCheck(ledger: Ledger, accountId: AccountId, summary: ImportSummary): StatementBalanceCheck | undefined {
+  const { opening_balance_cents, closing_balance_cents, first_posted_date, last_posted_date } = summary;
+  if (
+    opening_balance_cents === undefined ||
+    closing_balance_cents === undefined ||
+    first_posted_date === undefined ||
+    last_posted_date === undefined
+  ) {
+    return undefined;
+  }
+  return checkStatementBalance(ledger, accountId, {
+    opening_cents: opening_balance_cents,
+    closing_cents: closing_balance_cents,
+    first_date: first_posted_date,
+    last_date: last_posted_date,
+    pending_cents: summary.pending_skipped.total_cents,
+    left_out_cents: leftOutRows(summary).reduce((sum, row) => sum + row.amount_cents, 0),
+  });
 }
 
 const ADD_KINDS = ["expense", "income", "savings", "fee", "transfer", "settlement", "spouse-expense", "valuation"] as const;
@@ -888,6 +1000,22 @@ async function runConfig(ctx: Context): Promise<void> {
       if (name !== undefined) {
         account.name = name;
         changes.push(`Rename ${account.id} to "${name}"`);
+      }
+      const openingBalance = ctx.str("opening-balance");
+      const openingDate = ctx.str("opening-date");
+      if (openingBalance !== undefined || openingDate !== undefined) {
+        let cents = account.opening_balance_cents;
+        if (openingBalance !== undefined) {
+          try {
+            cents = parseAmountCents(openingBalance);
+          } catch {
+            throw new UsageError(
+              `Invalid --opening-balance "${openingBalance}", expected an amount like 1234.50 (or --opening-balance=-1234.50 when owed)`,
+            );
+          }
+        }
+        const date = openingDate === undefined ? account.opening_date : parseDate(openingDate, "--opening-date");
+        changes.push(...describeOpening(updated, account.id, cents, date));
       }
       if (changes.length === 0) {
         if (ctx.json) printJson(ctx, account);

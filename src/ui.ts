@@ -5,7 +5,7 @@
 
 import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
-import type { BucketStatus, PeriodStatus, SpendingBucket, TransferGroup } from "./budget-engine.ts";
+import type { BucketStatus, PeriodStatus, SpendingBucket, StatementBalanceCheck, TransferGroup } from "./budget-engine.ts";
 import type { ImportRow, ImportSummary } from "./csv-import.ts";
 import { parseIsoDate } from "./dates.ts";
 import type { HoldingsReport, TrendFigures, TrendReport } from "./reporting.ts";
@@ -363,6 +363,32 @@ export function renderImportSummary(summary: ImportSummary, unpaired: readonly T
   return lines.join("\n");
 }
 
+/** The ledger balance against the statement's, with the likeliest cause of a gap. */
+export function renderBalanceCheck(check: StatementBalanceCheck, leftOut: number, style: Style): string {
+  const { opening, closing } = check;
+  if (check.matches) {
+    return style.green(`Balance matches the statement: ${formatCents(closing.ledger_cents)} on ${formatDate(closing.date)}`);
+  }
+  const lines = [
+    style.yellow(
+      `Balance differs from the statement on ${formatDate(closing.date)}: ledger ${formatCents(closing.ledger_cents)}, ` +
+        `statement ${formatCents(closing.statement_cents)} (${formatCents(closing.difference_cents)})`,
+    ),
+  ];
+  if (check.explained_by_left_out) {
+    lines.push(`  The difference is the ${leftOut} row(s) left out of this import.`);
+  } else if (opening.difference_cents !== 0) {
+    lines.push(
+      `  The ledger is already off when the statement starts: ${formatCents(opening.ledger_cents)} against ` +
+        `${formatCents(opening.statement_cents)} on ${formatDate(opening.date)}. ` +
+        "Is a statement missing, or the opening balance wrong?",
+    );
+  } else {
+    lines.push("  Look for rows from another statement on the same dates, or a transfer counted twice.");
+  }
+  return lines.join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // Trends and holdings
 
@@ -463,7 +489,16 @@ export function renderConfig(ledger: Ledger, style: Style): string {
   sections.push(
     `${style.bold("Accounts")}\n${indent(
       table(
-        [{ header: "Id" }, { header: "Name" }, { header: "Type" }, { header: "Status" }, { header: "Suffix" }, { header: "Savings" }],
+        [
+          { header: "Id" },
+          { header: "Name" },
+          { header: "Type" },
+          { header: "Status" },
+          { header: "Suffix" },
+          { header: "Savings" },
+          { header: "Opening", align: "right" },
+          { header: "Opened" },
+        ],
         ledger.accounts.map((account) => [
           account.id,
           account.name,
@@ -471,6 +506,8 @@ export function renderConfig(ledger: Ledger, style: Style): string {
           account.status,
           account.number_suffix ?? "",
           account.counts_toward_savings ? "yes" : "no",
+          formatCents(account.opening_balance_cents),
+          account.opening_date,
         ]),
       ),
     )}`,

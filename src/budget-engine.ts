@@ -8,7 +8,7 @@
  * `display_*` fields clamp at zero for progress bars.
  */
 
-import { daysBetween } from "./dates.ts";
+import { addDays, daysBetween } from "./dates.ts";
 import { getPeriodBounds, PayScheduleGapError, PeriodBoundsError, resolveTransactionPeriod } from "./pay-cycle.ts";
 import type { PeriodBounds } from "./pay-cycle.ts";
 import type {
@@ -300,7 +300,8 @@ export function computeSavingsFlow(
  * An account's balance worked out from the ledger: opening balance, the
  * account's own transactions, and the mirror of single-leg transfers naming it
  * as the counterparty (so never-imported savings accounts still grow).
- * Only transactions posted on or before `asOf` count.
+ * The opening balance is the balance at the start of `opening_date`, so only
+ * transactions posted from `opening_date` to `asOf` count.
  */
 export function deriveAccountBalance(
   ledger: Ledger,
@@ -310,16 +311,94 @@ export function deriveAccountBalance(
 ): Cents {
   const account = ledger.accounts.find((candidate) => candidate.id === accountId);
   if (account === undefined) throw new RangeError(`Account "${accountId}" is not registered`);
+  const counts = (date: IsoDate) => date >= account.opening_date && date <= asOf;
   let balance = account.opening_balance_cents;
   for (const transaction of ledger.transactions) {
-    if (transaction.account_id === accountId && transaction.posted_date <= asOf) balance += transaction.amount_cents;
+    if (transaction.account_id === accountId && counts(transaction.posted_date)) balance += transaction.amount_cents;
   }
   for (const group of transfers) {
     if (group.legs.length !== 1) continue;
     const leg = group.legs[0]!;
-    if (leg.counterparty_account_id === accountId && leg.posted_date <= asOf) balance -= leg.amount_cents;
+    if (leg.counterparty_account_id === accountId && counts(leg.posted_date)) balance -= leg.amount_cents;
   }
   return balance;
+}
+
+// ---------------------------------------------------------------------------
+// Opening balances and statement checks
+// ---------------------------------------------------------------------------
+
+/**
+ * Sets an account's opening balance and date, and keeps the opening of every
+ * debt linked to it in step (owed = minus the balance, never below zero).
+ * Mutates `ledger`; returns the ids of the debts it changed.
+ */
+export function setAccountOpening(ledger: Ledger, accountId: AccountId, cents: Cents, date: IsoDate): string[] {
+  const account = ledger.accounts.find((candidate) => candidate.id === accountId);
+  if (account === undefined) throw new RangeError(`Account "${accountId}" is not registered`);
+  account.opening_balance_cents = cents;
+  account.opening_date = date;
+  const owed = Math.max(0, -cents);
+  const changed: string[] = [];
+  for (const debt of ledger.debts) {
+    if (debt.account_id !== accountId || debt.opening_balance_cents === owed) continue;
+    debt.opening_balance_cents = owed;
+    changed.push(debt.id);
+  }
+  return changed;
+}
+
+export interface BalanceComparison {
+  date: IsoDate;
+  statement_cents: Cents;
+  ledger_cents: Cents;
+  /** Ledger minus statement. */
+  difference_cents: Cents;
+}
+
+export interface StatementBalanceCheck {
+  /** The ledger balance at the start of the statement's first day against its opening balance. */
+  opening: BalanceComparison;
+  /** The ledger balance at the end of its last day against its closing balance less pending rows. */
+  closing: BalanceComparison;
+  matches: boolean;
+  /** The closing gap is exactly the rows left out of the import, and the opening agrees. */
+  explained_by_left_out: boolean;
+}
+
+export interface StatementBalances {
+  opening_cents: Cents;
+  closing_cents: Cents;
+  first_date: IsoDate;
+  last_date: IsoDate;
+  /** Pending rows, which count toward the closing balance but are never imported. */
+  pending_cents: Cents;
+  /** Statement rows not imported (unclassified, skipped, repeats declined). */
+  left_out_cents: Cents;
+}
+
+/** Compares the ledger's derived balance for an account with a statement's opening and closing balances. */
+export function checkStatementBalance(
+  ledger: Ledger,
+  accountId: AccountId,
+  statement: StatementBalances,
+  transfers: readonly TransferGroup[] = analyseTransfers(ledger),
+): StatementBalanceCheck {
+  const compare = (date: IsoDate, expected: Cents, asOf: IsoDate): BalanceComparison => {
+    const derived = deriveAccountBalance(ledger, accountId, asOf, transfers);
+    return { date, statement_cents: expected, ledger_cents: derived, difference_cents: derived - expected };
+  };
+  const opening = compare(statement.first_date, statement.opening_cents, addDays(statement.first_date, -1));
+  const closing = compare(statement.last_date, statement.closing_cents - statement.pending_cents, statement.last_date);
+  return {
+    opening,
+    closing,
+    matches: closing.difference_cents === 0,
+    explained_by_left_out:
+      closing.difference_cents !== 0 &&
+      opening.difference_cents === 0 &&
+      closing.difference_cents === -statement.left_out_cents,
+  };
 }
 
 // ---------------------------------------------------------------------------

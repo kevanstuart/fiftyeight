@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   analyseTransfers,
   applyBps,
+  checkStatementBalance,
   computeSavingsFlow,
   deriveAccountBalance,
   divideRounded,
@@ -10,6 +11,7 @@ import {
   getPeriodStatus,
   listPeriods,
   ratioBps,
+  setAccountOpening,
 } from "../src/budget-engine.ts";
 import { validateLedger } from "../src/ledger.ts";
 import { engineLedger, makeTransaction } from "./helpers.ts";
@@ -321,6 +323,93 @@ describe("deriveAccountBalance", () => {
   it("sums an account's own transactions", () => {
     // -320 000 opening, -200 000 groceries, +20 000 refund, -30 000 streaming, +300 000 payment
     assert.equal(deriveAccountBalance(engineLedger(), "credit_card", "2027-01-31"), -230_000);
+  });
+
+  it("ignores transactions and single-leg transfers before the opening date", () => {
+    const ledger = engineLedger();
+    ledger.transactions.push(
+      makeTransaction("old-card-spend", {
+        account_id: "credit_card",
+        posted_date: "2026-10-20",
+        amount_cents: -50_000,
+        kind: "expense",
+        category: "groceries",
+        split: "solo",
+      }),
+      makeTransaction("old-sweep", {
+        posted_date: "2026-10-20",
+        amount_cents: -10_000,
+        kind: "transfer",
+        transfer_group_id: "g-old",
+        counterparty_account_id: "mm_general",
+      }),
+    );
+    assert.equal(deriveAccountBalance(ledger, "credit_card", "2027-01-31"), -230_000);
+    assert.equal(deriveAccountBalance(ledger, "mm_general", "2027-01-31"), 2_500_000);
+
+    // Before the opening date only the opening counts.
+    assert.equal(deriveAccountBalance(ledger, "credit_card", "2026-10-31"), -320_000);
+  });
+});
+
+describe("setAccountOpening", () => {
+  it("sets the opening and keeps a linked debt in step", () => {
+    const ledger = engineLedger();
+    assert.deepEqual(setAccountOpening(ledger, "credit_card", -123_450, "2026-10-15"), ["card"]);
+    const card = ledger.accounts.find((account) => account.id === "credit_card")!;
+    assert.deepEqual([card.opening_balance_cents, card.opening_date], [-123_450, "2026-10-15"]);
+    assert.equal(ledger.debts[0]?.opening_balance_cents, 123_450);
+  });
+
+  it("owes nothing when the card opens in credit, and leaves unchanged debts out", () => {
+    const ledger = engineLedger();
+    assert.deepEqual(setAccountOpening(ledger, "credit_card", 5_000, "2026-11-01"), ["card"]);
+    assert.equal(ledger.debts[0]?.opening_balance_cents, 0);
+    assert.deepEqual(setAccountOpening(ledger, "credit_card", 7_000, "2026-11-01"), []);
+    assert.deepEqual(setAccountOpening(ledger, "cheque", 1, "2026-11-01"), []);
+    assert.throws(() => setAccountOpening(ledger, "savings_pot" as never, 0, "2026-11-01"), RangeError);
+  });
+});
+
+describe("checkStatementBalance", () => {
+  // The card opens at -R3,200 on 1 Nov 2026 and is at -R2,300 by 31 Jan 2027.
+  const statement = {
+    opening_cents: -320_000,
+    closing_cents: -240_000,
+    first_date: "2026-11-01",
+    last_date: "2027-01-31",
+    pending_cents: -10_000,
+    left_out_cents: 0,
+  };
+
+  it("matches the closing balance less pending rows", () => {
+    const check = checkStatementBalance(engineLedger(), "credit_card", statement);
+    assert.deepEqual(check.opening, { date: "2026-11-01", statement_cents: -320_000, ledger_cents: -320_000, difference_cents: 0 });
+    assert.deepEqual(check.closing, { date: "2027-01-31", statement_cents: -230_000, ledger_cents: -230_000, difference_cents: 0 });
+    assert.equal(check.matches, true);
+    assert.equal(check.explained_by_left_out, false);
+  });
+
+  it("explains a gap that is exactly the rows left out", () => {
+    const check = checkStatementBalance(engineLedger(), "credit_card", {
+      ...statement,
+      closing_cents: -260_000,
+      left_out_cents: -20_000,
+    });
+    assert.equal(check.closing.difference_cents, 20_000);
+    assert.equal(check.matches, false);
+    assert.equal(check.explained_by_left_out, true);
+  });
+
+  it("shows a gap that is already there when the statement starts", () => {
+    const check = checkStatementBalance(engineLedger(), "credit_card", {
+      ...statement,
+      opening_cents: -300_000,
+      closing_cents: -220_000,
+      left_out_cents: -20_000,
+    });
+    assert.equal(check.opening.difference_cents, -20_000);
+    assert.equal(check.explained_by_left_out, false);
   });
 });
 
