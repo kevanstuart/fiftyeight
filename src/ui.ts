@@ -348,8 +348,18 @@ export function describeRow(row: Pick<ImportRow, "posted_date" | "amount_cents" 
 export function renderImportSummary(summary: ImportSummary, unpaired: readonly TransferGroup[], style: Style): string {
   const lines = [
     style.bold(`Import into ${summary.account_id}`) +
-      (summary.balance_checked ? style.green("  (balance check passed)") : style.yellow("  (no balance check)")),
+      (summary.balance_checked
+        ? style.green("  (balance check passed)")
+        : summary.stated_opening_balance_cents !== undefined
+          ? style.yellow("  (opening taken from the closing balance)")
+          : style.yellow("  (no balance check)")),
   ];
+  if (summary.stated_opening_balance_cents !== undefined && summary.opening_balance_cents !== undefined) {
+    lines.push(
+      `  Opening balance ${formatCents(summary.opening_balance_cents)} (closing balance less every row); ` +
+        `the file says ${formatCents(summary.stated_opening_balance_cents)}.`,
+    );
+  }
   const rows: string[][] = [
     ["Statement rows", String(summary.rows)],
     ["Imported", String(summary.imported)],

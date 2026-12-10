@@ -572,6 +572,73 @@ describe("import", () => {
     assert.equal(saved.debts[0]?.opening_balance_cents, 100_000);
   });
 
+  /** The card export with its opening balance overstated by R100. */
+  const OVERSTATED_CARD = CARD_CSV.replace(",0,OPEN,-1000.00,", ",0,OPEN,-900.00,");
+  const card = async (file: string) => (await loadLedger(file)).accounts.find((account) => account.id === "credit_card")!;
+
+  it("rejects a statement that doesn't balance without a terminal, pointing to --trust-closing", async () => {
+    const file = await ledgerFile(importLedger());
+    const result = await run(["import", await csvFile(OVERSTATED_CARD), "--account", "credit_card", "--ledger", file]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /gap R100\.00[\s\S]*--trust-closing/);
+    assert.equal((await loadLedger(file)).transactions.length, 0);
+  });
+
+  it("imports it using the closing balance with --trust-closing", async () => {
+    const file = await ledgerFile(importLedger());
+    const args = ["import", await csvFile(OVERSTATED_CARD), "--account", "credit_card", "--trust-closing", "--ledger", file];
+    const result = await run(args);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /opening taken from the closing balance/);
+    assert.match(result.stdout, /Opening balance -R1,000\.00 \(closing balance less every row\); the file says -R900\.00/);
+    assert.deepEqual([(await card(file)).opening_balance_cents, (await card(file)).opening_date], [-100_000, "2026-11-02"]);
+
+    const json = JSON.parse((await run([...args, "--json", "--dry-run"])).stdout) as {
+      summary: { stated_opening_balance_cents: number; opening_balance_cents: number };
+    };
+    assert.deepEqual([json.summary.opening_balance_cents, json.summary.stated_opening_balance_cents], [-100_000, -90_000]);
+  });
+
+  it("asks in a terminal, and imports nothing if you decline", async () => {
+    const file = await ledgerFile(importLedger());
+    const statement = await csvFile(OVERSTATED_CARD);
+    const declined = await run(["import", statement, "--account", "credit_card", "--ledger", file], {
+      steps: [{ expect: /gap R100\.00[\s\S]*Import it using the closing balance\?/, answer: false }],
+    });
+    assert.equal(declined.code, 1);
+    assert.match(declined.stderr, /Import cancelled/);
+
+    const accepted = await run(["import", statement, "--account", "credit_card", "--ledger", file], {
+      steps: [
+        { expect: /Import it using the closing balance\?/, answer: true },
+        { expect: /Kind/, answer: "skip" }, // the Uber Eats refund
+        { expect: /Set credit_card's opening balance to -R1,000\.00/, answer: true },
+        { expect: /Save to/, answer: true },
+      ],
+    });
+    assert.equal(accepted.code, 0, accepted.stderr);
+    assert.equal((await card(file)).opening_balance_cents, -100_000);
+  });
+
+  it("checks a later export with an overstated opening against the ledger", async () => {
+    const file = await ledgerFile(importLedger());
+    await importJson(file, CARD_CSV, "credit_card");
+    // A later export from 4 Nov: the true balance then is -R1,319.80, but the file says -R1,200.00.
+    const later = CARD_CSV.split("\n")
+      .filter((line) => !/HIST,2026110[23]/.test(line))
+      .join("\n")
+      .replace(",0,OPEN,-1000.00,", ",0,OPEN,-1200.00,");
+    const result = await run(["import", await csvFile(later), "--account", "credit_card", "--trust-closing", "--ledger", file, "--json"]);
+    assert.equal(result.code, 0, result.stderr);
+    const { opening_balance, balance_check } = JSON.parse(result.stdout) as {
+      opening_balance: unknown;
+      balance_check: { opening: { difference_cents: number }; explained_by_left_out: boolean };
+    };
+    assert.equal(opening_balance, null);
+    assert.equal(balance_check.opening.difference_cents, 0);
+    assert.equal(balance_check.explained_by_left_out, true); // only the unmatched Uber Eats refund
+  });
+
   it("refuses a statement for another account", async () => {
     const file = await ledgerFile(importLedger());
     const result = await run(["import", await csvFile(CHEQUE_CSV), "--account", "credit_card", "--ledger", file]);

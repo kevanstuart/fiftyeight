@@ -41,6 +41,8 @@ export class StatementBalanceError extends ImportError {
   override name = "StatementBalanceError";
   readonly expectedCloseCents: Cents;
   readonly actualCloseCents: Cents;
+  /** Opening plus rows, minus the closing balance. */
+  readonly gapCents: Cents;
 
   constructor(expectedCloseCents: Cents, actualCloseCents: Cents) {
     super(
@@ -49,6 +51,7 @@ export class StatementBalanceError extends ImportError {
     );
     this.expectedCloseCents = expectedCloseCents;
     this.actualCloseCents = actualCloseCents;
+    this.gapCents = expectedCloseCents - actualCloseCents;
   }
 }
 
@@ -178,6 +181,11 @@ export interface ParsedStatement {
   closing_balance_cents?: Cents;
   /** Whether opening balance + every row (pending included) was checked against the closing balance. */
   balance_checked: boolean;
+  /**
+   * The file's own opening balance, set only when it didn't balance and the
+   * opening was worked out from the closing balance instead (`trustClosing`).
+   */
+  stated_opening_balance_cents?: Cents;
   rows: StatementRow[];
   /** Pending card authorisations (`OUTS AUTH`). They reappear once settled, so they are not imported. */
   pending: StatementRow[];
@@ -188,24 +196,33 @@ const METADATA_MARKERS = new Set(["BRANCH", "ACC-NO", "OPEN", "CLOSE"]);
 const HIST_MIN_FIELDS = 7;
 const PENDING = /^OUTS AUTH\b/i;
 
+export interface ParseStatementOptions {
+  /**
+   * When opening + rows doesn't equal the closing balance, work the opening out
+   * as the closing balance less every row instead of rejecting the file. Card
+   * exports that start mid-cycle can overstate their opening balance.
+   */
+  trustClosing?: boolean;
+}
+
 /**
  * Parses a statement. Standard Bank exports (`HIST` rows, with metadata rows
  * marked in column 2) are read by position; anything else falls back to
  * finding columns by header name.
  */
-export function parseStatement(text: string): ParsedStatement {
+export function parseStatement(text: string, options: ParseStatementOptions = {}): ParsedStatement {
   const rows = parseCsv(text);
   const isStandardBank = rows.some(
     ({ fields }) => fields[0]?.trim() === "HIST" || METADATA_MARKERS.has(fields[2]?.trim() ?? ""),
   );
-  const statement = isStandardBank ? parseStandardBank(rows) : parseWithHeader(rows);
+  const statement = isStandardBank ? parseStandardBank(rows, options) : parseWithHeader(rows);
   if (statement.rows.length + statement.pending.length === 0) {
     throw new StatementFormatError("statement contains no transactions");
   }
   return statement;
 }
 
-function parseStandardBank(rows: CsvRow[]): ParsedStatement {
+function parseStandardBank(rows: CsvRow[], options: ParseStatementOptions): ParsedStatement {
   const statement: ParsedStatement = { format: "standard_bank", balance_checked: false, rows: [], pending: [] };
 
   for (const { line, fields } of rows) {
@@ -255,9 +272,15 @@ function parseStandardBank(rows: CsvRow[]): ParsedStatement {
 
   const { opening_balance_cents: open, closing_balance_cents: close } = statement;
   if (open !== undefined && close !== undefined) {
-    const total = [...statement.rows, ...statement.pending].reduce((sum, row) => sum + row.amount_cents, open);
-    if (total !== close) throw new StatementBalanceError(total, close);
-    statement.balance_checked = true;
+    const movement = [...statement.rows, ...statement.pending].reduce((sum, row) => sum + row.amount_cents, 0);
+    if (open + movement === close) {
+      statement.balance_checked = true;
+    } else if (options.trustClosing === true) {
+      statement.stated_opening_balance_cents = open;
+      statement.opening_balance_cents = close - movement;
+    } else {
+      throw new StatementBalanceError(open + movement, close);
+    }
   }
   return statement;
 }
@@ -477,6 +500,8 @@ export interface ImportOptions {
    * (occurrence 2 or more). Return true to keep it. Without it, repeats are kept.
    */
   confirmDuplicate?: (row: ImportRow, context: DuplicateContext) => Promise<boolean> | boolean;
+  /** Import a statement that doesn't balance, taking its opening from the closing balance. */
+  trustClosing?: boolean;
 }
 
 export interface ImportSummary {
@@ -486,6 +511,8 @@ export interface ImportSummary {
   opening_balance_cents?: Cents;
   closing_balance_cents?: Cents;
   balance_checked: boolean;
+  /** The file's own opening balance, when the opening was worked out from the closing balance instead. */
+  stated_opening_balance_cents?: Cents;
   /** Earliest and latest posted dates of the statement's settled rows. */
   first_posted_date?: IsoDate;
   last_posted_date?: IsoDate;
@@ -533,7 +560,7 @@ export async function importStatement(text: string, ledger: Ledger, options: Imp
   const account = ledger.accounts.find((candidate) => candidate.id === accountId);
   if (account === undefined) throw new AccountMismatchError(`Account "${accountId}" is not registered in the ledger`);
 
-  const statement = parseStatement(text);
+  const statement = parseStatement(text, { trustClosing: options.trustClosing === true });
   if (
     account.number_suffix !== undefined &&
     statement.account_number !== undefined &&
@@ -559,6 +586,9 @@ export async function importStatement(text: string, ledger: Ledger, options: Imp
     ...(statement.opening_balance_cents !== undefined && { opening_balance_cents: statement.opening_balance_cents }),
     ...(statement.closing_balance_cents !== undefined && { closing_balance_cents: statement.closing_balance_cents }),
     balance_checked: statement.balance_checked,
+    ...(statement.stated_opening_balance_cents !== undefined && {
+      stated_opening_balance_cents: statement.stated_opening_balance_cents,
+    }),
     ...postedDateRange(statement.rows),
     rows: statement.rows.length,
     imported: 0,
