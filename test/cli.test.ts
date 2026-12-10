@@ -727,6 +727,51 @@ describe("config", () => {
     assert.equal((await run(["config", "account", "cheque", "--opening-balance", "-5", "--ledger", file])).code, 2);
   });
 
+  it("adds a schedule with a month override, and changes overrides", async () => {
+    const file = await ledgerFile();
+    await run(["config", "schedule", "end", "2", "--until", "2027-06-30", "--ledger", file]);
+    const added = await run([
+      "config", "schedule", "add", "--source", "New job", "--payday-day", "25",
+      "--month-override", "12=18", "--from", "2027-07-01", "--ledger", file,
+    ]);
+    assert.equal(added.code, 0, added.stderr);
+    const schedule = () => loadLedger(file).then((ledger) => ledger.settings.pay_schedules[2]!);
+    assert.deepEqual((await schedule()).month_overrides, [{ month: 12, payday_day: 18 }]);
+    assert.match((await run(["config", "--ledger", file])).stdout, /New job +25 +2027-07-01 +Dec: 18/);
+
+    const changed = await run(["config", "schedule", "override", "3", "6=20", "--ledger", file]);
+    assert.match(changed.stdout, /Pay schedule "New job" pays on day 20 in month 6/);
+    await run(["config", "schedule", "override", "3", "12=19", "--ledger", file]);
+    assert.deepEqual((await schedule()).month_overrides, [
+      { month: 6, payday_day: 20 },
+      { month: 12, payday_day: 19 },
+    ]);
+    await run(["config", "schedule", "override", "3", "6=none", "--ledger", file]);
+    await run(["config", "schedule", "override", "3", "12=none", "--ledger", file]);
+    assert.equal((await schedule()).month_overrides, undefined);
+
+    for (const bad of ["13=18", "12=32", "Dec=18", "12"]) {
+      assert.equal((await run(["config", "schedule", "override", "3", bad, "--ledger", file])).code, 2, bad);
+    }
+    assert.equal((await run(["config", "schedule", "override", "3", "--ledger", file])).code, 2);
+    const noDay = await run([
+      "config", "schedule", "add", "--source", "X", "--payday-day", "1", "--month-override", "12=none",
+      "--from", "2030-01-01", "--ledger", file,
+    ]);
+    assert.equal(noDay.code, 2);
+  });
+
+  it("lists stored rows a schedule change would move, and keeps their period", async () => {
+    const file = await ledgerFile();
+    // A December payday on the 28th puts the 24 Dec salary back into 2026-12.
+    const result = await run(["config", "schedule", "override", "2", "12=28", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /1 stored transaction\(s\) would now fall in a different period/);
+    assert.match(result.stdout, /2026-12-24 {2}R60,000\.00 .* 2027-01 → 2026-12/);
+    const salary = (await loadLedger(file)).transactions.find((transaction) => transaction.id === "salary")!;
+    assert.equal(salary.budget_period, "2027-01");
+  });
+
   it("adds and ends pay schedules, rejecting overlaps", async () => {
     const file = await ledgerFile();
     const overlap = await run(["config", "schedule", "add", "--source", "Bonus", "--payday-day", "15", "--from", "2027-01-01", "--ledger", file]);

@@ -237,6 +237,13 @@ export function checkLedgerRules(ledger: Ledger): ValidationIssue[] {
     if (schedule.effective_until !== undefined && schedule.effective_until < schedule.effective_from) {
       fail(`/settings/pay_schedules/${index}/effective_until`, "must not be before effective_from");
     }
+    const months = new Set<number>();
+    (schedule.month_overrides ?? []).forEach((override, i) => {
+      if (months.has(override.month)) {
+        fail(`/settings/pay_schedules/${index}/month_overrides/${i}/month`, `duplicate override for month ${override.month}`);
+      }
+      months.add(override.month);
+    });
   }
   schedules.sort((a, b) => a.schedule.effective_from.localeCompare(b.schedule.effective_from));
   for (let i = 1; i < schedules.length; i++) {

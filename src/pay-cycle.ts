@@ -5,7 +5,7 @@
 
 import { addDays, addMonths, daysInMonth, isIsoDate, isPeriodId, parseIsoDate, toIsoDate, toPeriodId } from "./dates.ts";
 import { getSouthAfricanPublicHolidays, isBusinessDay } from "./holidays.ts";
-import type { IsoDate, PaySchedule, PeriodId, Settings, Transaction } from "./types.ts";
+import type { IsoDate, PaydayOverride, PaySchedule, PeriodId, Settings, Transaction } from "./types.ts";
 
 export class PayScheduleGapError extends Error {
   override name = "PayScheduleGapError";
@@ -29,6 +29,25 @@ interface ScheduleWindow {
   payday_day: number;
   effective_from?: IsoDate;
   effective_until?: IsoDate;
+  month_overrides?: readonly PaydayOverride[];
+}
+
+/** The schedule's target day for `month` (1–12), taking any month override. */
+export function scheduleTargetDay(schedule: ScheduleWindow, month: number): number {
+  return schedule.month_overrides?.find((override) => override.month === month)?.payday_day ?? schedule.payday_day;
+}
+
+/** The schedule's effective payday in a month, or undefined when it falls outside the schedule's range. */
+function schedulePayday(
+  schedule: ScheduleWindow,
+  year: number,
+  month: number,
+  extraHolidays: Iterable<IsoDate>,
+): IsoDate | undefined {
+  const payday = getEffectivePayday(year, month, scheduleTargetDay(schedule, month), extraHolidays);
+  if (schedule.effective_from !== undefined && payday < schedule.effective_from) return undefined;
+  if (schedule.effective_until !== undefined && payday > schedule.effective_until) return undefined;
+  return payday;
 }
 
 const MIN_YEAR = 1995;
@@ -89,7 +108,8 @@ export function getEffectivePayday(
  *
  * `targetPayday` is a day of the month, or pay schedules for pay structures
  * that change over time. A schedule only produces paydays that fall within its
- * `effective_from`…`effective_until` range.
+ * `effective_from`…`effective_until` range, and uses its `month_overrides`
+ * target day in those months.
  */
 export function resolveBudgetPeriod(
   dateStr: IsoDate,
@@ -112,9 +132,8 @@ export function resolveBudgetPeriod(
   for (const offset of [-1, 0, 1]) {
     const candidate = addMonths(year, month, offset);
     for (const schedule of schedules) {
-      const payday = getEffectivePayday(candidate.year, candidate.month, schedule.payday_day, extraHolidays);
-      if (schedule.effective_from !== undefined && payday < schedule.effective_from) continue;
-      if (schedule.effective_until !== undefined && payday > schedule.effective_until) continue;
+      const payday = schedulePayday(schedule, candidate.year, candidate.month, extraHolidays);
+      if (payday === undefined) continue;
       if (payday <= dateStr && (latest === undefined || payday > latest.payday)) {
         latest = { payday, ...candidate };
       }
@@ -172,9 +191,8 @@ export function getPeriodBounds(
   const earliestPayday = (y: number, m: number): IsoDate | undefined => {
     let earliest: IsoDate | undefined;
     for (const schedule of settings.pay_schedules) {
-      const payday = getEffectivePayday(y, m, schedule.payday_day, extraHolidays);
-      if (payday < schedule.effective_from) continue;
-      if (schedule.effective_until !== undefined && payday > schedule.effective_until) continue;
+      const payday = schedulePayday(schedule, y, m, extraHolidays);
+      if (payday === undefined) continue;
       if (earliest === undefined || payday < earliest) earliest = payday;
     }
     return earliest;

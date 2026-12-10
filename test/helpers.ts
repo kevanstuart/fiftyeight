@@ -23,6 +23,11 @@ export interface BrokenLedgerCase {
 /** Each case breaks one rule written in the JSON schema. */
 export const SCHEMA_RULE_CASES: BrokenLedgerCase[] = [
   {
+    name: "pay schedule month override outside 1–12",
+    breakLedger: (l) => (l.settings.pay_schedules[0].month_overrides = [{ month: 13, payday_day: 18 }]),
+    expectedPath: "/settings/pay_schedules/0/month_overrides/0/month",
+  },
+  {
     name: "wrong schema version",
     breakLedger: (l) => (l.schema_version = 2),
     expectedPath: "/schema_version",
@@ -150,6 +155,15 @@ export const LEDGER_RULE_CASES: BrokenLedgerCase[] = [
     name: "pay schedule ending before it starts",
     breakLedger: (l) => (l.settings.pay_schedules[0].effective_until = "2024-12-31"),
     expectedPath: "/settings/pay_schedules/0/effective_until",
+  },
+  {
+    name: "two overrides for the same month",
+    breakLedger: (l) =>
+      (l.settings.pay_schedules[0].month_overrides = [
+        { month: 12, payday_day: 18 },
+        { month: 12, payday_day: 20 },
+      ]),
+    expectedPath: "/settings/pay_schedules/0/month_overrides/1/month",
   },
   {
     name: "overlapping pay schedules",

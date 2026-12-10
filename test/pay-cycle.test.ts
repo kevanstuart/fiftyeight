@@ -9,6 +9,7 @@ import {
   PayScheduleGapError,
   resolveBudgetPeriod,
   resolveTransactionPeriod,
+  scheduleTargetDay,
 } from "../src/pay-cycle.ts";
 import type { PaySchedule } from "../src/types.ts";
 
@@ -244,5 +245,47 @@ describe("getPeriodBounds", () => {
 
   it("rejects a malformed period", () => {
     assert.throws(() => getPeriodBounds("2027-13", settings), RangeError);
+  });
+});
+
+describe("month overrides", () => {
+  // Contractor payouts to 30 Nov 2026, then a salary on the 25th that is paid on the 18th every December.
+  const schedules: PaySchedule[] = [
+    { source: "Contractor payouts", payday_day: 31, effective_from: "2026-01-01", effective_until: "2026-11-30" },
+    { source: "Salary", payday_day: 25, effective_from: "2026-12-01", month_overrides: [{ month: 12, payday_day: 18 }] },
+  ];
+  const settings = { pay_schedules: schedules };
+
+  it("uses the override day in its month only", () => {
+    assert.equal(scheduleTargetDay(schedules[1]!, 12), 18);
+    assert.equal(scheduleTargetDay(schedules[1]!, 1), 25);
+    assert.equal(scheduleTargetDay(schedules[0]!, 12), 31);
+  });
+
+  it("starts the next period on the early December payday", () => {
+    assert.equal(resolveBudgetPeriod("2026-12-17", schedules), "2026-12");
+    assert.equal(resolveBudgetPeriod("2026-12-18", schedules), "2027-01");
+    assert.equal(resolveBudgetPeriod("2026-12-24", schedules), "2027-01");
+    assert.equal(resolveBudgetPeriod("2027-01-25", schedules), "2027-02");
+    assert.deepEqual(getPeriodBounds("2026-12", settings), { start: "2026-11-30", end: "2026-12-17" });
+    assert.deepEqual(getPeriodBounds("2027-01", settings), { start: "2026-12-18", end: "2027-01-24" });
+  });
+
+  it("still moves back from a weekend", () => {
+    // 18 Dec 2027 is a Saturday.
+    assert.equal(resolveBudgetPeriod("2027-12-16", schedules), "2027-12");
+    assert.equal(resolveBudgetPeriod("2027-12-17", schedules), "2028-01");
+    assert.deepEqual(getPeriodBounds("2028-01", settings), { start: "2027-12-17", end: "2028-01-24" });
+  });
+
+  it("ignores an override payday outside the schedule's range", () => {
+    const late: PaySchedule[] = [
+      { source: "Contractor payouts", payday_day: 31, effective_from: "2026-01-01", effective_until: "2026-12-19" },
+      { source: "Salary", payday_day: 25, effective_from: "2026-12-20", month_overrides: [{ month: 12, payday_day: 18 }] },
+    ];
+    // Neither schedule pays in December 2026: the 18th is before the salary starts,
+    // and the 31st is after the payouts end.
+    assert.equal(resolveBudgetPeriod("2026-12-31", late), "2026-12");
+    assert.equal(resolveBudgetPeriod("2027-01-25", late), "2027-02");
   });
 });

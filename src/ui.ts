@@ -58,6 +58,14 @@ export function formatDate(date: IsoDate): string {
   return `${day} ${MONTHS[month - 1]} ${year}`;
 }
 
+/** Month overrides as "Dec: 18, Jun: 20". */
+export function formatMonthOverrides(overrides: readonly { month: number; payday_day: number }[]): string {
+  return [...overrides]
+    .sort((a, b) => a.month - b.month)
+    .map((override) => `${MONTHS[override.month - 1]}: ${override.payday_day}`)
+    .join(", ");
+}
+
 /** A progress bar clamped to 0–100%, with `!` when over the limit. */
 export function bar(value: Cents, limit: Cents | null, width = 20): string {
   if (limit === null || limit <= 0) return "";
@@ -518,13 +526,21 @@ export function renderConfig(ledger: Ledger, style: Style): string {
         ? "  None. Add one with `fiftyeight config schedule add`."
         : indent(
             table(
-              [{ header: "#" }, { header: "Source" }, { header: "Day" }, { header: "From" }, { header: "Until" }],
+              [
+                { header: "#" },
+                { header: "Source" },
+                { header: "Day" },
+                { header: "From" },
+                { header: "Until" },
+                { header: "Month overrides" },
+              ],
               settings.pay_schedules.map((schedule, i) => [
                 String(i + 1),
                 schedule.source,
                 String(schedule.payday_day),
                 schedule.effective_from,
                 schedule.effective_until ?? "",
+                formatMonthOverrides(schedule.month_overrides ?? []),
               ]),
             ),
           )
