@@ -82,6 +82,14 @@ export interface PaySchedule {
   payday_day: number;
   effective_from: IsoDate;
   effective_until?: IsoDate;
+  /** A different target day in particular months every year (e.g. an early December payroll). */
+  month_overrides?: PaydayOverride[];
+}
+
+export interface PaydayOverride {
+  /** Month of the year, 1–12. */
+  month: number;
+  payday_day: number;
 }
 
 export interface CategorizationRule {

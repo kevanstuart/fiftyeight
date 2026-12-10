@@ -98,7 +98,21 @@
         "source": { "$ref": "#/$defs/text" },
         "payday_day": { "type": "integer", "minimum": 1, "maximum": 31 },
         "effective_from": { "$ref": "#/$defs/date" },
-        "effective_until": { "$ref": "#/$defs/date" }
+        "effective_until": { "$ref": "#/$defs/date" },
+        "month_overrides": {
+          "$comment": "A different target day in particular months every year, e.g. an early December payroll. One entry per month.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/payday_override" }
+        }
+      }
+    },
+    "payday_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["month", "payday_day"],
+      "properties": {
+        "month": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "payday_day": { "type": "integer", "minimum": 1, "maximum": 31 }
       }
     },
     "categorization_rule": {

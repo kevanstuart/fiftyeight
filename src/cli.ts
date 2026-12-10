@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { analyseTransfers, checkStatementBalance, getPeriodStatus, setAccountOpening } from "./budget-engine.ts";
+import { analyseTransfers, checkStatementBalance, findPeriodMismatches, getPeriodStatus, setAccountOpening } from "./budget-engine.ts";
 import { classifyRow, cleanDescription, importStatement, parseAmountCents } from "./csv-import.ts";
 import type { Classification, ImportOptions, ImportSummary } from "./csv-import.ts";
 import { addMonths, isIsoDate, isPeriodId, toIsoDate, toPeriodId } from "./dates.ts";
@@ -49,6 +49,7 @@ import {
   describeRow,
   formatCents,
   formatDate,
+  formatMonthOverrides,
   renderBalanceCheck,
   renderConfig,
   renderHoldings,
@@ -183,11 +184,16 @@ transfers.`,
   config rule move <n> <to>
   config account <id> [--suffix 1234|none] [--savings yes|no] [--status active|dormant|closed] [--name <text>]
                        [--opening-balance <R>] [--opening-date <date>]
-  config schedule add --source <text> --payday-day <1-31> --from <date> [--until <date>]
+  config schedule add --source <text> --payday-day <1-31> --from <date> [--until <date>] [--month-override <month>=<day>]...
   config schedule end <n> --until <date>
+  config schedule override <n> <month>=<day>|<month>=none
   config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--limit <category>=<R>|none]...
   config category add <id> --name <text> --pillar <pillar>
   config holiday add <date>
+
+A month override pays on a different day in that month every year, e.g.
+--month-override 12=18 for an early December payroll (still moved back to the
+preceding business day).
 
 An opening balance is signed as the statement shows it (negative when the card
 is owed); write a negative one as --opening-balance=-1234.50. Changing an
@@ -237,6 +243,7 @@ const OPTIONS = {
   target: { type: "string" },
   limit: { type: "string", multiple: true },
   "copy-from": { type: "string" },
+  "month-override": { type: "string", multiple: true },
   pillar: { type: "string" },
 } as const;
 
@@ -417,6 +424,40 @@ function parsePositiveAmount(text: string, flag: string): Cents {
   }
   if (cents <= 0) throw new UsageError(`${flag} must be more than zero`);
   return cents;
+}
+
+/**
+ * After a pay schedule change, lists stored transactions the new schedules
+ * would put in a different period. Stored periods are kept: they are authoritative.
+ */
+function reportPeriodShifts(ctx: Context, before: Ledger, after: Ledger): void {
+  const existing = new Set(findPeriodMismatches(before).map((m) => `${m.transaction_id}#${m.resolved}`));
+  const shifts = findPeriodMismatches(after).filter((m) => !existing.has(`${m.transaction_id}#${m.resolved}`));
+  if (shifts.length === 0) return;
+  const byId = new Map(after.transactions.map((transaction) => [transaction.id, transaction]));
+  const lines = shifts.slice(0, 20).map((shift) => {
+    const transaction = byId.get(shift.transaction_id)!;
+    return `  ${transaction.posted_date}  ${formatCents(transaction.amount_cents)}  ${transaction.description_raw}  ${shift.stored} → ${shift.resolved ?? "no schedule"}`;
+  });
+  if (shifts.length > lines.length) lines.push(`  …and ${shifts.length - lines.length} more`);
+  ctx.info(
+    [
+      `${shifts.length} stored transaction(s) would now fall in a different period. They keep their stored period;`,
+      "edit budget_period in the ledger for any that should move:",
+      ...lines,
+    ].join("\n"),
+  );
+}
+
+/** `12=18` (December pays on the 18th) or `12=none` (remove the override). */
+function parseMonthOverride(text: string, flag: string): { month: number; payday_day: number | null } {
+  const match = /^(\d{1,2})=(\d{1,2}|none)$/.exec(text.trim());
+  const month = Number(match?.[1]);
+  const day = match?.[2] === "none" ? null : Number(match?.[2]);
+  if (match === null || month < 1 || month > 12 || (day !== null && (day < 1 || day > 31))) {
+    throw new UsageError(`Invalid ${flag} "${text}", expected <month 1–12>=<day 1–31>, e.g. 12=18`);
+  }
+  return { month, payday_day: day };
 }
 
 function parseDate(text: string, flag: string): IsoDate {
@@ -1038,14 +1079,24 @@ async function runConfig(ctx: Context): Promise<void> {
         const payday = Number(day);
         if (!Number.isInteger(payday) || payday < 1 || payday > 31) throw new UsageError("--payday-day must be 1–31");
         const until = ctx.str("until");
+        const overrides = ctx.list("month-override").map((text) => {
+          const { month, payday_day } = parseMonthOverride(text, "--month-override");
+          if (payday_day === null) throw new UsageError(`--month-override "${text}" needs a day`);
+          return { month, payday_day };
+        });
         schedules.push({
           source,
           payday_day: payday,
           effective_from: parseDate(from, "--from"),
           ...(until !== undefined && { effective_until: parseDate(until, "--until") }),
+          ...(overrides.length > 0 && { month_overrides: overrides }),
         });
         schedules.sort((a, b) => a.effective_from.localeCompare(b.effective_from));
-        await commit(ctx, updated, [`Add pay schedule "${source}" on day ${payday} from ${from}${until ? ` until ${until}` : ""}`]);
+        const overrideText = overrides.length > 0 ? ` (${formatMonthOverrides(overrides)})` : "";
+        reportPeriodShifts(ctx, ledger, updated);
+        await commit(ctx, updated, [
+          `Add pay schedule "${source}" on day ${payday}${overrideText} from ${from}${until ? ` until ${until}` : ""}`,
+        ]);
         return;
       }
       if (action === "end") {
@@ -1053,10 +1104,28 @@ async function runConfig(ctx: Context): Promise<void> {
         const until = ctx.str("until");
         if (until === undefined) throw new UsageError("config schedule end needs --until");
         schedules[index]!.effective_until = parseDate(until, "--until");
+        reportPeriodShifts(ctx, ledger, updated);
         await commit(ctx, updated, [`End pay schedule "${schedules[index]!.source}" on ${until}`]);
         return;
       }
-      throw new UsageError('config schedule needs "add" or "end"');
+      if (action === "override") {
+        const index = parseIndex(rest[0], schedules.length, "schedule");
+        if (rest[1] === undefined) throw new UsageError("config schedule override needs <month>=<day> or <month>=none");
+        const { month, payday_day } = parseMonthOverride(rest[1], "override");
+        const schedule = schedules[index]!;
+        const others = (schedule.month_overrides ?? []).filter((override) => override.month !== month);
+        const next = payday_day === null ? others : [...others, { month, payday_day }].sort((a, b) => a.month - b.month);
+        if (next.length > 0) schedule.month_overrides = next;
+        else delete schedule.month_overrides;
+        reportPeriodShifts(ctx, ledger, updated);
+        await commit(ctx, updated, [
+          payday_day === null
+            ? `Remove the month ${month} override from pay schedule "${schedule.source}"`
+            : `Pay schedule "${schedule.source}" pays on day ${payday_day} in month ${month}`,
+        ]);
+        return;
+      }
+      throw new UsageError('config schedule needs "add", "end" or "override"');
     }
 
     case "budget": {
