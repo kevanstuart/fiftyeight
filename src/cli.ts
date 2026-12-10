@@ -9,7 +9,7 @@ import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { analyseTransfers, checkStatementBalance, findPeriodMismatches, getPeriodStatus, setAccountOpening } from "./budget-engine.ts";
-import { classifyRow, cleanDescription, importStatement, parseAmountCents } from "./csv-import.ts";
+import { classifyRow, cleanDescription, importStatement, parseAmountCents, StatementBalanceError } from "./csv-import.ts";
 import type { Classification, ImportOptions, ImportSummary } from "./csv-import.ts";
 import { addMonths, isIsoDate, isPeriodId, toIsoDate, toPeriodId } from "./dates.ts";
 import { createLedger, LedgerNotFoundError, LedgerValidationError, loadLedger, saveLedger, validateLedger } from "./ledger.ts";
@@ -141,7 +141,7 @@ to the earliest period with shared costs that isn't settled.
   --settle             Finalize the period; the unpaid balance carries forward
   --settlement <id>    A settlement payment for this period (repeatable)
   --no-payment         Settle with no payment, carrying the whole delta`,
-  import: `Usage: fiftyeight import <file> --account <id> [--dry-run] [--yes]
+  import: `Usage: fiftyeight import <file> --account <id> [--dry-run] [--yes] [--trust-closing]
 
 Imports a Standard Bank CSV. Interactively asks how to classify rows no rule
 matches (and offers to save a rule) and whether to keep same-day repeats.
@@ -150,7 +150,12 @@ Without a terminal or with --yes, unmatched rows are reported and repeats kept.
 On an account's first import it offers to take the statement's opening
 balance (unattended only while the opening is still R0.00), and for a statement
 older than the opening it offers to move the opening back. Afterwards it checks
-the ledger balance against the statement's closing balance.`,
+the ledger balance against the statement's closing balance.
+
+A statement whose opening balance plus rows doesn't equal its closing balance
+is rejected. In a terminal you can choose to import it using the closing
+balance (the opening is worked back from it); --trust-closing does the same
+without asking. Card exports that start mid-cycle can need this.`,
   add: `Usage: fiftyeight add <kind> [options]
 
 Kinds: expense, income, savings, fee, transfer, settlement, spouse-expense, valuation
@@ -244,6 +249,7 @@ const OPTIONS = {
   limit: { type: "string", multiple: true },
   "copy-from": { type: "string" },
   "month-override": { type: "string", multiple: true },
+  "trust-closing": { type: "boolean" },
   pillar: { type: "string" },
 } as const;
 
@@ -648,7 +654,7 @@ async function runImport(ctx: Context): Promise<void> {
       );
   }
 
-  const result = await importStatement(text, ledger, options);
+  const result = await importWithClosingFallback(ctx, text, ledger, options);
   const updated = structuredClone(ledger);
   for (const leg of result.updated_transactions) {
     const index = updated.transactions.findIndex((transaction) => transaction.id === leg.id);
@@ -699,6 +705,32 @@ async function runImport(ctx: Context): Promise<void> {
   for (const rule of learned) changes.push(`Add rule "${rule.match}" → ${rule.kind}${rule.category ? ` / ${rule.category}` : ""}`);
   changes.push(...openingChanges);
   await commit(ctx, updated, changes);
+}
+
+/**
+ * Imports the statement; when it doesn't balance, asks (or takes `--trust-closing`)
+ * to import it using its closing balance, with the opening worked back from it.
+ */
+async function importWithClosingFallback(ctx: Context, text: string, ledger: Ledger, options: ImportOptions) {
+  if (ctx.bool("trust-closing")) return importStatement(text, ledger, { ...options, trustClosing: true });
+  try {
+    return await importStatement(text, ledger, options);
+  } catch (error) {
+    if (!(error instanceof StatementBalanceError)) throw error;
+    const explanation =
+      `The file's opening balance doesn't match its rows and closing balance (gap ${formatCents(error.gapCents)}). ` +
+      "Card exports that start mid-cycle can overstate their opening balance.";
+    if (!ctx.interactive) {
+      throw new Error(
+        `${explanation}\nRe-run with --trust-closing to import it using the closing balance; ` +
+          "the ledger balance check then shows whether rows are really missing.",
+      );
+    }
+    if (!(await ctx.prompter().confirm(`${explanation}\nImport it using the closing balance?`, false))) {
+      throw new Error("Import cancelled: the statement does not balance.");
+    }
+    return importStatement(text, ledger, { ...options, trustClosing: true });
+  }
 }
 
 /**

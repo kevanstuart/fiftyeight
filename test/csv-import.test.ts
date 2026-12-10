@@ -152,8 +152,23 @@ describe("parseStatement (Standard Bank)", () => {
       assert.ok(error instanceof StatementBalanceError);
       assert.equal(error.expectedCloseCents, 2179440);
       assert.equal(error.actualCloseCents, 2179450);
+      assert.equal(error.gapCents, -10);
       return true;
     });
+  });
+
+  it("works the opening back from the closing balance when asked", () => {
+    const overstated = CARD_CSV.replace(",0,OPEN,-1000.00,", ",0,OPEN,-900.00,");
+    assert.throws(() => parseStatement(overstated), StatementBalanceError);
+    const statement = parseStatement(overstated, { trustClosing: true });
+    assert.equal(statement.opening_balance_cents, -100_000);
+    assert.equal(statement.stated_opening_balance_cents, -90_000);
+    assert.equal(statement.balance_checked, false);
+
+    // A statement that balances is unaffected.
+    const balanced = parseStatement(CARD_CSV, { trustClosing: true });
+    assert.equal(balanced.balance_checked, true);
+    assert.equal(balanced.stated_opening_balance_cents, undefined);
   });
 
   it("rejects a missing row (the balance no longer adds up)", () => {
