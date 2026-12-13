@@ -343,6 +343,44 @@ describe("add", () => {
     assert.deepEqual([spouse.amount_cents, spouse.budget_period, spouse.category], [30_000, "2027-01", "pharmacy"]);
   });
 
+  it("works out the full spouse expense from your share with --my-share", async () => {
+    const file = await ledgerFile();
+    const base = ["add", "spouse-expense", "--ledger", file, "--date", "2026-12-28", "--category", "groceries", "--description", "x"];
+    const result = await run([...base, "--amount", "875", "--my-share"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Add spouse expense R1,750\.00 \(your share R875\.00\) on 2026-12-28/);
+    assert.equal((await loadLedger(file)).spouse_expenses.at(-1)!.amount_cents, 175_000);
+
+    const plain = await run([...base, "--amount", "875"]);
+    assert.doesNotMatch(plain.stdout, /your share/);
+    assert.equal((await loadLedger(file)).spouse_expenses.at(-1)!.amount_cents, 87_500);
+  });
+
+  it("rounds a --my-share amount to the cent for an uneven share", async () => {
+    const ledger = engineLedger();
+    ledger.settings.reconciliation.spouse_paid_user_share_bps = 4_200;
+    const file = await ledgerFile(ledger);
+    const args = ["add", "spouse-expense", "--ledger", file, "--amount", "100", "--my-share", "--category", "groceries", "--description", "x"];
+    assert.equal((await run(args)).code, 0);
+    // R100 / 42% = R238.095… → R238.10
+    assert.equal((await loadLedger(file)).spouse_expenses.at(-1)!.amount_cents, 23_810);
+  });
+
+  it("rejects --my-share on other kinds and with a 0% spouse-paid share", async () => {
+    const file = await ledgerFile();
+    const other = await run(["add", "expense", "--ledger", file, "--amount", "5", "--category", "petrol", "--split", "solo", "--description", "x", "--my-share"]);
+    assert.equal(other.code, 2);
+    assert.match(other.stderr, /--my-share only applies to add spouse-expense/);
+
+    const ledger = engineLedger();
+    ledger.settings.reconciliation.spouse_paid_user_share_bps = 0;
+    const zeroFile = await ledgerFile(ledger);
+    const zero = await run(["add", "spouse-expense", "--ledger", zeroFile, "--amount", "5", "--my-share", "--category", "groceries", "--description", "x"]);
+    assert.equal(zero.code, 1);
+    assert.match(zero.stderr, /above 0%/);
+    assert.equal((await loadLedger(zeroFile)).spouse_expenses.length, ledger.spouse_expenses.length);
+  });
+
   it("asks for missing details in a terminal", async () => {
     const file = await ledgerFile();
     const result = await run(["add", "expense", "--ledger", file], {
