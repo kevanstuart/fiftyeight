@@ -8,7 +8,14 @@ import { randomBytes } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { analyseTransfers, checkStatementBalance, findPeriodMismatches, getPeriodStatus, setAccountOpening } from "./budget-engine.ts";
+import {
+  analyseTransfers,
+  checkStatementBalance,
+  divideRounded,
+  findPeriodMismatches,
+  getPeriodStatus,
+  setAccountOpening,
+} from "./budget-engine.ts";
 import { classifyRow, cleanDescription, importStatement, parseAmountCents, StatementBalanceError } from "./csv-import.ts";
 import type { Classification, ImportOptions, ImportSummary } from "./csv-import.ts";
 import { addMonths, isIsoDate, isPeriodId, toIsoDate, toPeriodId } from "./dates.ts";
@@ -170,6 +177,8 @@ Kinds: expense, income, savings, fee, transfer, settlement, spouse-expense, valu
   --direction in|out   Transfer: money into or out of --account (default out)
   --refund             Expense: money back (reduces spending)
   --outgoing           Settlement: a payment you made to your spouse
+  --my-share           Spouse expense: --amount is your share; the full amount
+                       your spouse paid is worked out and stored
   --period <YYYY-MM>   Override the budget period
   --notes <text>
 
@@ -230,6 +239,7 @@ const OPTIONS = {
   direction: { type: "string" },
   refund: { type: "boolean" },
   outgoing: { type: "boolean" },
+  "my-share": { type: "boolean" },
   notes: { type: "string" },
   value: { type: "string" },
   "opening-date": { type: "string" },
@@ -815,10 +825,22 @@ function statementCheck(ledger: Ledger, accountId: AccountId, summary: ImportSum
 const ADD_KINDS = ["expense", "income", "savings", "fee", "transfer", "settlement", "spouse-expense", "valuation"] as const;
 type AddKind = (typeof ADD_KINDS)[number];
 
+/**
+ * The full amount your spouse paid, worked back from your share of it
+ * (`spouse_paid_user_share_bps`), rounded to the cent half away from zero.
+ */
+function fullFromShare(shareCents: Cents, shareBps: number): Cents {
+  if (shareBps <= 0) {
+    throw new Error("--my-share needs a spouse-paid share above 0% (settings.reconciliation.spouse_paid_user_share_bps)");
+  }
+  return divideRounded(shareCents * 10_000, shareBps);
+}
+
 async function runAdd(ctx: Context): Promise<void> {
   const kindArg = ctx.positionals[1];
   if (kindArg === undefined) throw new UsageError(`add needs a kind: ${ADD_KINDS.join(", ")}`);
   const kind = oneOf<AddKind>(kindArg, ADD_KINDS, "kind");
+  if (ctx.bool("my-share") && kind !== "spouse-expense") throw new UsageError("--my-share only applies to add spouse-expense");
   const ledger = await loadLedger(ctx.ledgerPath);
   if (kind === "valuation") return addValuation(ctx, ledger);
 
@@ -864,10 +886,13 @@ async function runAdd(ctx: Context): Promise<void> {
   const updated = structuredClone(ledger);
 
   if (kind === "spouse-expense") {
+    const myShare = ctx.bool("my-share") ? amount : undefined;
+    const shareBps = ledger.settings.reconciliation.spouse_paid_user_share_bps;
+    const fullAmount = myShare === undefined ? amount : fullFromShare(myShare, shareBps);
     const expense: SpouseExpense = {
       id: newId("se"),
       date,
-      amount_cents: amount,
+      amount_cents: fullAmount,
       description: description!,
       category: category!,
       budget_period:
@@ -876,9 +901,10 @@ async function runAdd(ctx: Context): Promise<void> {
       ...(notes !== undefined && { notes }),
     };
     updated.spouse_expenses.push(expense);
+    const shareNote = myShare === undefined ? "" : ` (your share ${formatCents(myShare)})`;
     if (ctx.json) printJson(ctx, expense);
     await commit(ctx, updated, [
-      `Add spouse expense ${formatCents(amount)} on ${date} (${expense.category}) in ${expense.budget_period}`,
+      `Add spouse expense ${formatCents(fullAmount)}${shareNote} on ${date} (${expense.category}) in ${expense.budget_period}`,
     ]);
     return;
   }
