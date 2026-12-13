@@ -434,7 +434,7 @@ export const CHEQUE_CSV = [
   "0,999,BRANCH,0,,TEST BRANCH,0,0",
   ",123451111,ACC-NO,0,,,0,0",
   ",0,OPEN,10000,OPEN BALANCE,,0,0",
-  "HIST,20261102,,1300,IB PAYMENT FROM,JANELLE BOLTON,00379,0",
+  "HIST,20261102,,1300,IB PAYMENT FROM,JORDAN SMITH,00379,0",
   "HIST,20261102,,-5500,INSURANCE PREMIUM,OLDMUTCOL    12345678901234567,00381,0",
   "HIST,20261103,,-4000,IB TRANSFER TO,*****9992222   19H39 *****2222,00378,0",
   "HIST,20261103,##,-1.6,FEE: ELECTRICITY PURCHASE,,01931,0",
@@ -461,7 +461,7 @@ export const CARD_CSV = [
 ].join("\n");
 
 export const RULES: CategorizationRule[] = [
-  { match: "JANELLE BOLTON", kind: "settlement", direction: "in" },
+  { match: "JORDAN SMITH", kind: "settlement", direction: "in" },
   { match: "OLDMUTCOL", kind: "savings", category: "retirement", direction: "out" },
   { match: "IB TRANSFER", kind: "transfer" },
   { match: "FUND TRANSFERS", kind: "transfer", direction: "in" },

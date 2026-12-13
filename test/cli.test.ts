@@ -450,13 +450,13 @@ describe("import", () => {
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /Repeats skipped\s+1/);
     assert.match(result.stdout, /Skipped by you\s+1/);
-    assert.match(result.stdout, /Add rule "JANELLE BOLTON" → settlement/);
+    assert.match(result.stdout, /Add rule "JORDAN SMITH" → settlement/);
     assert.match(result.stdout, /Set cheque opening balance to R10,000\.00 on 2026-11-02/);
     assert.match(result.stdout, /Balance differs[\s\S]*the 2 row\(s\) left out of this import/);
 
     const ledger = await loadLedger(file);
     assert.deepEqual(ledger.settings.categorization_rules.at(-1), {
-      match: "JANELLE BOLTON",
+      match: "JORDAN SMITH",
       kind: "settlement",
       direction: "in",
     });
@@ -480,7 +480,7 @@ describe("import", () => {
     const result = await run(["import", await csvFile(CHEQUE_CSV), "--account", "cheque", "--ledger", file]);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /Unclassified \(not imported\)\s+2/);
-    assert.match(result.stdout, /JANELLE BOLTON/);
+    assert.match(result.stdout, /JORDAN SMITH/);
     assert.match(result.stdout, /awaiting import/);
     const ledger = await loadLedger(file);
     assert.equal(ledger.transactions.filter((t) => t.description_raw.includes("KARATE")).length, 2);
