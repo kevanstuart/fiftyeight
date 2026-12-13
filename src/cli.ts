@@ -27,6 +27,7 @@ import {
   listUnassignedSettlements,
   periodsWithSharedActivity,
   ReconciliationAlreadySettledError,
+  suggestSettlements,
 } from "./reconciliation.ts";
 import { holdingsReport, trendReport } from "./reporting.ts";
 import type { StatementBalanceCheck, TransferGroup } from "./budget-engine.ts";
@@ -55,6 +56,7 @@ import {
   createTerminalPrompter,
   describeRow,
   formatCents,
+  formatRand,
   formatDate,
   formatMonthOverrides,
   renderBalanceCheck,
@@ -64,6 +66,7 @@ import {
   renderReconciliation,
   renderRules,
   renderSettlementChoices,
+  renderWhatsApp,
   renderStatus,
   renderTrends,
   renderUnpairedTransfers,
@@ -140,14 +143,21 @@ overwrite an existing file. Next: add pay schedules with "config schedule add".`
 Shows income, spending by pillar against limits (your share and cash paid),
 variable burn rate and daily allowance, savings progress, surplus and
 unpaired transfers. Defaults to the period today falls in.`,
-  reconcile: `Usage: fiftyeight reconcile [period] [--settle] [--settlement <id>]... [--no-payment]
+  reconcile: `Usage: fiftyeight reconcile [period] [--settle] [--settlement <id>]... [--no-payment] [--whatsapp]
 
 Shows the 58/42 reconciliation and unassigned settlement payments. Defaults
 to the earliest period with shared costs that isn't settled.
 
   --settle             Finalize the period; the unpaid balance carries forward
   --settlement <id>    A settlement payment for this period (repeatable)
-  --no-payment         Settle with no payment, carrying the whole delta`,
+  --no-payment         Settle with no payment, carrying the whole amount due
+  --whatsapp           Print only plain text to paste into a chat: your
+                       spouse's part of each category, TOTAL and DIFF (the
+                       amount due), e.g. fiftyeight reconcile --whatsapp | pbcopy
+
+With rounding set (fiftyeight config reconciliation), your spouse's part of
+each category is rounded down before adding up, and the amount due is the
+delta rounded down; the rest is written off rather than carried forward.`,
   import: `Usage: fiftyeight import <file> --account <id> [--dry-run] [--yes] [--trust-closing]
 
 Imports a Standard Bank CSV. Interactively asks how to classify rows no rule
@@ -204,6 +214,11 @@ transfers.`,
   config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--limit <category>=<R>|none]...
   config category add <id> --name <text> --pillar <pillar>
   config holiday add <date>
+  config reconciliation [--round-share <R>|none] [--round-settlement <R>|none]
+
+--round-share 1 rounds your spouse's part of each category of shared costs
+you paid down to whole rands; --round-settlement 1000 rounds the amount due
+down to R1,000 and writes off the rest instead of carrying it forward.
 
 A month override pays on a different day in that month every year, e.g.
 --month-override 12=18 for an early December payroll (still moved back to the
@@ -240,6 +255,9 @@ const OPTIONS = {
   refund: { type: "boolean" },
   outgoing: { type: "boolean" },
   "my-share": { type: "boolean" },
+  whatsapp: { type: "boolean" },
+  "round-share": { type: "string" },
+  "round-settlement": { type: "string" },
   notes: { type: "string" },
   value: { type: "string" },
   "opening-date": { type: "string" },
@@ -585,15 +603,29 @@ async function runReconcile(ctx: Context): Promise<void> {
   const stored = ledger.reconciliations.find((reconciliation) => reconciliation.period_id === period);
   const unassigned = listUnassignedSettlements(ledger);
 
+  if (ctx.bool("whatsapp") && (ctx.bool("settle") || ctx.json)) {
+    throw new UsageError("--whatsapp can't be combined with --settle or --json");
+  }
   if (!ctx.bool("settle")) {
     const reconciliation = stored?.status === "settled" ? stored : computeReconciliation(ledger, period);
+    if (ctx.bool("whatsapp")) {
+      ctx.out(renderWhatsApp(reconciliation, ledger));
+      return;
+    }
+    const suggested = reconciliation.status === "settled" ? [] : suggestSettlements(ledger, reconciliation);
     if (ctx.json) {
-      printJson(ctx, { reconciliation, unassigned_settlements: unassigned });
+      printJson(ctx, {
+        reconciliation,
+        unassigned_settlements: unassigned,
+        suggested_settlement_ids: suggested.map((transaction) => transaction.id),
+      });
       return;
     }
     ctx.out(renderReconciliation(reconciliation, ledger.settings.reconciliation, ctx.style));
     if (reconciliation.status !== "settled") {
-      ctx.out(`\n${renderSettlementChoices(unassigned)}\n\nSettle with: fiftyeight reconcile ${period} --settle`);
+      const command = `fiftyeight reconcile ${period} --settle${suggested.map((transaction) => ` --settlement ${transaction.id}`).join("")}`;
+      const hint = suggested.length > 0 ? `Suggested (the payments match the amount due): ${command}` : `Settle with: ${command}`;
+      ctx.out(`\n${renderSettlementChoices(unassigned)}\n\n${hint}`);
     }
     return;
   }
@@ -621,8 +653,9 @@ async function runReconcile(ctx: Context): Promise<void> {
   if (ctx.json) printJson(ctx, { reconciliation: snapshot });
   else ctx.out(renderReconciliation(snapshot, ledger.settings.reconciliation, ctx.style));
   await commit(ctx, updated, [
-    `Settle ${period}: delta ${formatCents(snapshot.delta_cents)}, settled ${formatCents(snapshot.settled_cents)}, ` +
-      `${formatCents(snapshot.carried_forward_cents)} carried into ${nextPeriod(period)}`,
+    `Settle ${period}: delta ${formatCents(snapshot.delta_cents)}, ` +
+      (snapshot.written_off_cents ? `${formatCents(snapshot.written_off_cents)} written off, ` : "") +
+      `settled ${formatCents(snapshot.settled_cents)}, ${formatCents(snapshot.carried_forward_cents)} carried into ${nextPeriod(period)}`,
   ]);
 }
 
@@ -1255,6 +1288,45 @@ async function runConfig(ctx: Context): Promise<void> {
       if (!/^[a-z][a-z0-9_]*$/.test(id)) throw new UsageError(`Invalid category id "${id}"; use lower_snake_case`);
       updated.categories.push({ id, name, pillar: oneOf<Pillar>(pillar, PILLARS, "pillar") });
       await commit(ctx, updated, [`Add category ${id} (${pillar})`]);
+      return;
+    }
+
+    case "reconciliation": {
+      const roundShare = ctx.str("round-share");
+      const roundSettlement = ctx.str("round-settlement");
+      if (action !== undefined) throw new UsageError(`Unexpected "${action}" after config reconciliation`);
+      if (roundShare === undefined && roundSettlement === undefined) {
+        if (ctx.json) printJson(ctx, ledger.settings.reconciliation);
+        else ctx.out(renderConfig(ledger, ctx.style).split("\n\n")[0]!);
+        return;
+      }
+      const settings = updated.settings.reconciliation;
+      const changes: string[] = [];
+      const apply = (
+        value: string | undefined,
+        flag: string,
+        field: "user_part_round_down_cents" | "settlement_round_down_cents",
+        describe: string,
+      ) => {
+        if (value === undefined) return;
+        if (value === "none") {
+          delete settings[field];
+          changes.push(`Stop rounding ${describe}`);
+          return;
+        }
+        settings[field] = parsePositiveAmount(value, flag);
+        changes.push(`Round ${describe} down to ${formatRand(settings[field])}`);
+      };
+      apply(roundShare, "--round-share", "user_part_round_down_cents", "your spouse's part of each category");
+      apply(roundSettlement, "--round-settlement", "settlement_round_down_cents", "the amount due (writing off the rest)");
+      const settledPeriods = new Set(ledger.reconciliations.filter((r) => r.status === "settled").map((r) => r.period_id));
+      for (const period of periodsWithSharedActivity(ledger).filter((p) => !settledPeriods.has(p))) {
+        const before = computeReconciliation(ledger, period);
+        const after = computeReconciliation(updated, period);
+        const [was, now] = [before.due_cents ?? before.delta_cents, after.due_cents ?? after.delta_cents];
+        if (was !== now) ctx.info(`${period} (open): amount due ${formatCents(was)} → ${formatCents(now)}`);
+      }
+      await commit(ctx, updated, changes);
       return;
     }
 

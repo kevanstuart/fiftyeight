@@ -75,7 +75,9 @@
           "required": ["user_share_bps", "spouse_paid_user_share_bps"],
           "properties": {
             "user_share_bps": { "$ref": "#/$defs/basis_points" },
-            "spouse_paid_user_share_bps": { "$ref": "#/$defs/basis_points" }
+            "spouse_paid_user_share_bps": { "$ref": "#/$defs/basis_points" },
+            "user_part_round_down_cents": { "type": "integer", "minimum": 1 },
+            "settlement_round_down_cents": { "type": "integer", "minimum": 1 }
           }
         },
         "pay_schedules": { "type": "array", "items": { "$ref": "#/$defs/pay_schedule" } },
@@ -301,7 +303,24 @@
         },
         "settled_cents": { "$ref": "#/$defs/cents" },
         "carried_forward_cents": { "$ref": "#/$defs/cents" },
-        "finalized_at": { "$ref": "#/$defs/timestamp" }
+        "finalized_at": { "$ref": "#/$defs/timestamp" },
+        "user_part_lines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["category", "paid_cents", "part_cents"],
+            "properties": {
+              "category": { "$ref": "#/$defs/id" },
+              "paid_cents": { "$ref": "#/$defs/cents" },
+              "part_cents": { "$ref": "#/$defs/cents" }
+            }
+          }
+        },
+        "user_part_cents": { "$ref": "#/$defs/cents" },
+        "spouse_part_cents": { "$ref": "#/$defs/cents" },
+        "due_cents": { "$ref": "#/$defs/cents" },
+        "written_off_cents": { "$ref": "#/$defs/cents" }
       },
       "allOf": [
         {
