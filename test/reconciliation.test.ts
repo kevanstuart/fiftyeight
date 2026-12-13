@@ -9,11 +9,14 @@ import {
   listUnassignedSettlements,
   ReconciliationAlreadySettledError,
   ReconciliationOrderError,
+  roundDownToMultiple,
   SettlementAssignmentError,
   sharedTotals,
+  suggestSettlements,
 } from "../src/reconciliation.ts";
 import type { Ledger } from "../src/types.ts";
-import { engineLedger, loadFixture, makeTransaction } from "./helpers.ts";
+import { renderWhatsApp } from "../src/ui.ts";
+import { engineLedger, loadFixture, makeTransaction, roundingLedger } from "./helpers.ts";
 
 const FINALIZED_AT = "2027-01-26T08:00:00Z";
 
@@ -63,6 +66,14 @@ describe("computeReconciliation", () => {
       settlement_transaction_ids: [],
       settled_cents: 0,
       carried_forward_cents: 67_600,
+      user_part_lines: [
+        { category: "groceries", paid_cents: 180_000, part_cents: 75_600 },
+        { category: "shared_fixed", paid_cents: 100_000, part_cents: 42_000 },
+      ],
+      user_part_cents: 117_600,
+      spouse_part_cents: 50_000,
+      due_cents: 67_600,
+      written_off_cents: 0,
     });
   });
 
@@ -109,6 +120,14 @@ describe("finalizeReconciliation", () => {
         settled_cents: 50_000,
         carried_forward_cents: 17_600,
         finalized_at: FINALIZED_AT,
+        user_part_lines: [
+          { category: "groceries", paid_cents: 180_000, part_cents: 75_600 },
+          { category: "shared_fixed", paid_cents: 100_000, part_cents: 42_000 },
+        ],
+        user_part_cents: 117_600,
+        spouse_part_cents: 50_000,
+        due_cents: 67_600,
+        written_off_cents: 0,
       },
     ]);
     const result = await validateLedger(settled);
@@ -226,5 +245,109 @@ describe("listUnassignedSettlements", () => {
       finalizedAt: FINALIZED_AT,
     });
     assert.deepEqual(listUnassignedSettlements(settled), []);
+  });
+});
+
+describe("roundDownToMultiple", () => {
+  it("truncates toward zero to a multiple", () => {
+    assert.equal(roundDownToMultiple(2_916_821 * 4_200, 10_000, 100), 1_225_000); // R12,250.65 → R12,250
+    assert.equal(roundDownToMultiple(790_700, 1, 100_000), 700_000);
+    assert.equal(roundDownToMultiple(-250_050, 1, 100_000), -200_000);
+    assert.equal(roundDownToMultiple(99_999, 1, 100_000), 0);
+    assert.equal(roundDownToMultiple(-50, 1, 100), 0);
+    assert.equal(roundDownToMultiple(300, 1, 100), 300);
+  });
+
+  it("rejects a zero divisor or a non-positive multiple", () => {
+    assert.throws(() => roundDownToMultiple(1, 0, 100), RangeError);
+    assert.throws(() => roundDownToMultiple(1, 1, 0), RangeError);
+  });
+});
+
+describe("reconciliation rounding", () => {
+  const settle = (ledger: Ledger, ids: string[]) =>
+    finalizeReconciliation(ledger, "2027-01", { settlementTransactionIds: ids, finalizedAt: FINALIZED_AT });
+
+  it("rounds each category down before adding up, then rounds the amount due down", () => {
+    const draft = computeReconciliation(roundingLedger(), "2027-01");
+    assert.deepEqual(draft.user_part_lines, [
+      { category: "home_loan", paid_cents: 2_916_821, part_cents: 1_225_000 },
+      { category: "car", paid_cents: 750_741, part_cents: 315_300 },
+      { category: "utilities", paid_cents: 378_043, part_cents: 158_700 },
+      { category: "insurance", paid_cents: 243_519, part_cents: 102_200 },
+    ]);
+    assert.deepEqual(
+      [draft.user_part_cents, draft.spouse_part_cents, draft.delta_cents, draft.due_cents, draft.written_off_cents, draft.carried_forward_cents],
+      [1_801_200, 1_010_500, 790_700, 700_000, 90_700, 700_000],
+    );
+  });
+
+  it("writes off the remainder, so paying the amount due carries nothing", async () => {
+    const settled = settle(roundingLedger(), ["payment"]);
+    const snapshot = settled.reconciliations[0]!;
+    assert.deepEqual([snapshot.settled_cents, snapshot.written_off_cents, snapshot.carried_forward_cents], [700_000, 90_700, 0]);
+    assert.equal(computeReconciliation(settled, "2027-02").brought_forward_cents, 0);
+    const result = await validateLedger(settled);
+    assert.equal(result.ok, true, JSON.stringify(result));
+  });
+
+  it("carries only a shortfall against the amount due", () => {
+    const ledger = roundingLedger();
+    ledger.transactions.find((transaction) => transaction.id === "payment")!.amount_cents = 600_000;
+    assert.equal(settle(ledger, ["payment"]).reconciliations[0]!.carried_forward_cents, 100_000);
+  });
+
+  it("rounds a negative delta toward zero and writes off a delta below the multiple", () => {
+    const owing = roundingLedger();
+    owing.spouse_expenses[0]!.amount_cents = 3_102_500; // your half of R37,515 is R18,757.50
+    const draft = computeReconciliation(owing, "2027-01");
+    assert.equal(draft.delta_cents, 1_801_200 - 1_875_750);
+    assert.deepEqual([draft.due_cents, draft.written_off_cents], [0, -74_550]);
+
+    owing.spouse_expenses[0]!.amount_cents = 3_500_000; // your half of R41,490 is R20,745
+    const more = computeReconciliation(owing, "2027-01");
+    assert.equal(more.delta_cents, 1_801_200 - 2_074_500);
+    assert.deepEqual([more.due_cents, more.written_off_cents], [-200_000, -73_300]);
+  });
+
+  it("keeps the old single rounding when the settings are left out", () => {
+    const ledger = roundingLedger();
+    delete ledger.settings.reconciliation.user_part_round_down_cents;
+    delete ledger.settings.reconciliation.settlement_round_down_cents;
+    const draft = computeReconciliation(ledger, "2027-01");
+    // 4,289,124 × 42% = 1,801,432.08 → 1,801,432; minus 1,010,500
+    assert.deepEqual([draft.delta_cents, draft.due_cents, draft.written_off_cents, draft.carried_forward_cents], [790_932, 790_932, 0, 790_932]);
+  });
+
+  it("suggests the payments that make up the amount due", () => {
+    const ledger = roundingLedger();
+    assert.deepEqual(suggestSettlements(ledger, computeReconciliation(ledger, "2027-01")).map((t) => t.id), ["payment"]);
+
+    ledger.transactions.find((transaction) => transaction.id === "payment")!.amount_cents = 400_000;
+    ledger.transactions.push(makeTransaction("payment-2", { amount_cents: 300_000, kind: "settlement" }));
+    assert.deepEqual(suggestSettlements(ledger, computeReconciliation(ledger, "2027-01")).map((t) => t.id), ["payment-2", "payment"]);
+
+    ledger.transactions.find((transaction) => transaction.id === "payment-2")!.amount_cents = 250_000;
+    assert.deepEqual(suggestSettlements(ledger, computeReconciliation(ledger, "2027-01")), []);
+  });
+
+  it("renders the WhatsApp text from the snapshot", () => {
+    const ledger = roundingLedger();
+    const expected = ["Monthly:", "Home loan: 12,250", "Car: 3,153", "Utilities: 1,587", "Insurance: 1,022", "TOTAL: 18,012", "DIFF: 7,000"].join("\n");
+    assert.equal(renderWhatsApp(computeReconciliation(ledger, "2027-01"), ledger), expected);
+    const settled = settle(ledger, ["payment"]);
+    settled.settings.reconciliation.user_part_round_down_cents = 1; // later setting changes don't alter a settled month
+    assert.equal(renderWhatsApp(settled.reconciliations[0]!, settled), expected);
+  });
+
+  it("shows cents and a negative DIFF when there is no rounding and you owe your spouse", () => {
+    const ledger = roundingLedger();
+    delete ledger.settings.reconciliation.user_part_round_down_cents;
+    delete ledger.settings.reconciliation.settlement_round_down_cents;
+    ledger.spouse_expenses[0]!.amount_cents = 5_000_000;
+    const text = renderWhatsApp(computeReconciliation(ledger, "2027-01"), ledger);
+    assert.match(text, /^Home loan: 12,250\.65$/m);
+    assert.match(text, /^TOTAL: 18,014\.32$/m);
+    assert.match(text, /^DIFF: -10,230\.68$/m);
   });
 });

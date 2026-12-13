@@ -395,6 +395,40 @@ export function engineLedger(): Ledger {
   return ledger;
 }
 
+/**
+ * engineLedger with whole-rand and R1,000 reconciliation rounding, and made-up
+ * 2027-01 shared costs: four categories you paid, R20,210 your spouse paid and
+ * a R7,000 settlement. Your spouse's parts round down to R12,250, R3,153,
+ * R1,587 and R1,022 (R18,012); the delta is R7,907 and R7,000 is due.
+ */
+export function roundingLedger(): Ledger {
+  const ledger = engineLedger();
+  ledger.settings.reconciliation.user_part_round_down_cents = 100;
+  ledger.settings.reconciliation.settlement_round_down_cents = 100_000;
+  ledger.categories.push(
+    { id: "home_loan", name: "Home loan", pillar: "debt" },
+    { id: "car", name: "Car", pillar: "debt" },
+    { id: "insurance", name: "Insurance", pillar: "fixed" },
+    { id: "utilities", name: "Utilities", pillar: "fixed" },
+  );
+  ledger.transactions = ledger.transactions.filter((transaction) => transaction.split !== "shared" && transaction.kind !== "settlement");
+  const shared = (id: string, category: string, cents: number): Transaction =>
+    makeTransaction(id, { amount_cents: -cents, kind: "expense", category, split: "shared" });
+  ledger.transactions.push(
+    shared("bond", "home_loan", 2_916_821),
+    shared("car-finance", "car", 750_741),
+    shared("cover", "insurance", 243_519),
+    shared("rates", "utilities", 278_043),
+    shared("power", "utilities", 100_000),
+    makeTransaction("payment", { amount_cents: 700_000, kind: "settlement", posted_date: "2027-01-09" }),
+  );
+  ledger.spouse_expenses = [
+    { id: "sp-medical", date: "2027-01-04", amount_cents: 1_372_000, description: "Medical aid", category: "pharmacy", budget_period: "2027-01" },
+    { id: "sp-care", date: "2027-01-04", amount_cents: 649_000, description: "Childcare", category: "groceries", budget_period: "2027-01" },
+  ];
+  return ledger;
+}
+
 // Made-up statements in the real Standard Bank export layouts.
 export const CHEQUE_CSV = [
   "0,999,BRANCH,0,,TEST BRANCH,0,0",

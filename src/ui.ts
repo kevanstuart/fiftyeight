@@ -45,6 +45,16 @@ export function formatCents(cents: Cents): string {
   return `${sign}R${rand}.${String(abs % 100).padStart(2, "0")}`;
 }
 
+/** `R1`, `R1,000` or `R12.50`: rands without the cents when they are zero. */
+export function formatRand(cents: Cents): string {
+  return cents % 100 === 0 ? formatCents(cents).slice(0, -3) : formatCents(cents);
+}
+
+/** `12,250` or `-1,022.50`: no currency sign, cents only when there are some. */
+export function formatPlainAmount(cents: Cents): string {
+  return formatRand(cents).replace("R", "");
+}
+
 /** `15.8%`, or `–` when unknown. */
 export function formatPercent(bps: BasisPoints | null): string {
   return bps === null ? "–" : `${(bps / 100).toFixed(1)}%`;
@@ -276,8 +286,13 @@ export function renderReconciliation(
   style: Style,
 ): string {
   const spouseShare = 10_000 - settings.user_share_bps;
-  const userPart = Math.round((reconciliation.user_paid_shared_cents * spouseShare) / 10_000);
-  const spousePart = Math.round((reconciliation.spouse_paid_shared_cents * settings.spouse_paid_user_share_bps) / 10_000);
+  const userPart = reconciliation.user_part_cents ?? Math.round((reconciliation.user_paid_shared_cents * spouseShare) / 10_000);
+  const spousePart =
+    reconciliation.spouse_part_cents ??
+    Math.round((reconciliation.spouse_paid_shared_cents * settings.spouse_paid_user_share_bps) / 10_000);
+  const writtenOff = reconciliation.written_off_cents ?? 0;
+  const due = reconciliation.due_cents ?? reconciliation.delta_cents;
+  const settlementRounding = settings.settlement_round_down_cents;
   const state =
     reconciliation.status === "settled"
       ? style.green(`settled ${reconciliation.finalized_at?.slice(0, 10) ?? ""}`.trim())
@@ -293,11 +308,16 @@ export function renderReconciliation(
     ["Brought forward", "", "", formatCents(reconciliation.brought_forward_cents)],
     [style.bold("Delta"), "", "", style.bold(formatCents(reconciliation.delta_cents))],
   ];
+  if (settlementRounding !== undefined || writtenOff !== 0) {
+    const label = settlementRounding === undefined ? "Due" : `Due (rounded down to ${formatRand(settlementRounding)})`;
+    rows.push([style.bold(label), "", "", style.bold(formatCents(due))]);
+    rows.push(["Written off", "", "", formatCents(writtenOff)]);
+  }
   if (reconciliation.status === "settled") {
     rows.push(["Settled", "", "", formatCents(reconciliation.settled_cents)]);
     rows.push([style.bold("Carried forward"), "", "", style.bold(formatCents(reconciliation.carried_forward_cents))]);
   }
-  const outcome = reconciliation.status === "settled" ? reconciliation.carried_forward_cents : reconciliation.delta_cents;
+  const outcome = reconciliation.status === "settled" ? reconciliation.carried_forward_cents : due;
   const verdict =
     outcome > 0
       ? `Your spouse owes you ${formatCents(outcome)}`
@@ -306,7 +326,13 @@ export function renderReconciliation(
         : "All square";
   return [
     `${style.bold(`Reconciliation ${reconciliation.period_id}`)}  (${state})`,
-    style.dim("Delta = you paid × 42% − spouse paid × 50% + brought forward"),
+    style.dim(
+      `Delta = you paid × ${spouseShare / 100}%` +
+        (settings.user_part_round_down_cents === undefined
+          ? ""
+          : ` (each category rounded down to ${formatRand(settings.user_part_round_down_cents)})`) +
+        ` − spouse paid × ${settings.spouse_paid_user_share_bps / 100}% + brought forward`,
+    ),
     indent(
       table(
         [{ header: "" }, { header: "Amount", align: "right" }, { header: "Share" }, { header: "Owed to you", align: "right" }],
@@ -314,6 +340,24 @@ export function renderReconciliation(
       ),
     ),
     reconciliation.status === "settled" ? `${verdict}, carried into the next period.` : `${verdict}.`,
+  ].join("\n");
+}
+
+/**
+ * Plain text to paste into a chat: your spouse's part of each category of
+ * shared costs you paid, the total, and the amount due as DIFF (negative when
+ * you owe your spouse). Whole rands print without cents.
+ */
+export function renderWhatsApp(reconciliation: Reconciliation, ledger: Pick<Ledger, "categories" | "settings">): string {
+  const names = new Map(ledger.categories.map((category) => [category.id, category.name]));
+  const spouseShare = 10_000 - ledger.settings.reconciliation.user_share_bps;
+  const userPart = reconciliation.user_part_cents ?? Math.round((reconciliation.user_paid_shared_cents * spouseShare) / 10_000);
+  const lines = reconciliation.user_part_lines ?? [{ category: "Shared costs", paid_cents: reconciliation.user_paid_shared_cents, part_cents: userPart }];
+  return [
+    "Monthly:",
+    ...lines.map((line) => `${names.get(line.category) ?? line.category}: ${formatPlainAmount(line.part_cents)}`),
+    `TOTAL: ${formatPlainAmount(userPart)}`,
+    `DIFF: ${formatPlainAmount(reconciliation.due_cents ?? reconciliation.delta_cents)}`,
   ].join("\n");
 }
 
@@ -502,7 +546,13 @@ export function renderConfig(ledger: Ledger, style: Style): string {
   const sections: string[] = [];
   sections.push(
     `${style.bold("Reconciliation")}: you pay ${formatPercent(settings.reconciliation.user_share_bps)} of shared costs you paid, ` +
-      `${formatPercent(settings.reconciliation.spouse_paid_user_share_bps)} of those your spouse paid`,
+      `${formatPercent(settings.reconciliation.spouse_paid_user_share_bps)} of those your spouse paid` +
+      (settings.reconciliation.user_part_round_down_cents === undefined
+        ? ""
+        : `; your spouse's part rounded down to ${formatRand(settings.reconciliation.user_part_round_down_cents)} per category`) +
+      (settings.reconciliation.settlement_round_down_cents === undefined
+        ? ""
+        : `; amount due rounded down to ${formatRand(settings.reconciliation.settlement_round_down_cents)}, the rest written off`),
   );
   sections.push(
     `${style.bold("Accounts")}\n${indent(

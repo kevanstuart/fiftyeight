@@ -11,7 +11,7 @@ import { loadLedger, saveLedger } from "../src/ledger.ts";
 import type { Ledger } from "../src/types.ts";
 import { matchChoice } from "../src/ui.ts";
 import type { Choice, Prompter } from "../src/ui.ts";
-import { CARD_CSV, CHEQUE_CSV, engineLedger, importLedger } from "./helpers.ts";
+import { CARD_CSV, CHEQUE_CSV, engineLedger, importLedger, roundingLedger } from "./helpers.ts";
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -692,6 +692,34 @@ describe("import", () => {
 });
 
 describe("reconcile", () => {
+  it("shows the rounded amount due, the write-off and the matching payment", async () => {
+    const file = await ledgerFile(roundingLedger());
+    const result = await run(["reconcile", "2027-01", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /you paid × 42% \(each category rounded down to R1\)/);
+    assert.match(result.stdout, /Delta\s+R7,907\.00/);
+    assert.match(result.stdout, /Due \(rounded down to R1,000\)\s+R7,000\.00/);
+    assert.match(result.stdout, /Written off\s+R907\.00/);
+    assert.match(result.stdout, /Your spouse owes you R7,000\.00\./);
+    assert.match(result.stdout, /Suggested \(the payments match the amount due\): fiftyeight reconcile 2027-01 --settle --settlement payment/);
+
+    const json = JSON.parse((await run(["reconcile", "2027-01", "--json", "--ledger", file])).stdout);
+    assert.deepEqual([json.reconciliation.due_cents, json.reconciliation.written_off_cents, json.suggested_settlement_ids], [700_000, 90_700, ["payment"]]);
+
+    const settled = await run(["reconcile", "2027-01", "--settle", "--settlement", "payment", "--yes", "--ledger", file]);
+    assert.equal(settled.code, 0, settled.stderr);
+    assert.match(settled.stdout, /R907\.00 written off, settled R7,000\.00, R0\.00 carried into 2027-02/);
+  });
+
+  it("prints only the WhatsApp text with --whatsapp", async () => {
+    const file = await ledgerFile(roundingLedger());
+    const result = await run(["reconcile", "2027-01", "--whatsapp", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "Monthly:\nHome loan: 12,250\nCar: 3,153\nUtilities: 1,587\nInsurance: 1,022\nTOTAL: 18,012\nDIFF: 7,000");
+    assert.equal((await run(["reconcile", "2027-01", "--whatsapp", "--json", "--ledger", file])).code, 2);
+    assert.equal((await run(["reconcile", "2027-01", "--whatsapp", "--settle", "--ledger", file])).code, 2);
+  });
+
   it("shows the delta and the settlements to choose from", async () => {
     const result = await run(["reconcile", "--ledger", await ledgerFile()]);
     assert.equal(result.code, 0, result.stderr);
@@ -772,6 +800,25 @@ describe("trends", () => {
 });
 
 describe("config", () => {
+  it("sets and clears reconciliation rounding, listing open periods whose amount due changes", async () => {
+    const file = await ledgerFile();
+    const config = (...args: string[]) => run(["config", "reconciliation", ...args, "--yes", "--ledger", file]);
+    const set = await config("--round-share", "1", "--round-settlement", "R1,000");
+    assert.equal(set.code, 0, set.stderr);
+    assert.match(set.stdout, /2027-01 \(open\): amount due R676\.00 → R0\.00/);
+    assert.match(set.stdout, /Round your spouse's part of each category down to R1/);
+    assert.match(set.stdout, /Round the amount due \(writing off the rest\) down to R1,000/);
+    let settings = (await loadLedger(file)).settings.reconciliation;
+    assert.deepEqual([settings.user_part_round_down_cents, settings.settlement_round_down_cents], [100, 100_000]);
+    assert.match((await run(["config", "--ledger", file])).stdout, /amount due rounded down to R1,000, the rest written off/);
+
+    assert.equal((await config("--round-settlement", "none")).code, 0);
+    settings = (await loadLedger(file)).settings.reconciliation;
+    assert.deepEqual([settings.user_part_round_down_cents, settings.settlement_round_down_cents], [100, undefined]);
+    assert.equal((await config("--round-share", "0")).code, 2);
+    assert.equal((await config("--round-share", "-1")).code, 2);
+  });
+
   it("shows settings", async () => {
     const result = await run(["config", "--ledger", await ledgerFile()]);
     for (const text of ["Accounts", "Pay schedules", "Monthly salary", "Categories", "Categorization rules"]) {

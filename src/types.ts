@@ -74,6 +74,16 @@ export interface ReconciliationSettings {
   user_share_bps: BasisPoints;
   /** Your share of shared costs your spouse paid upfront (5000 = 50%). */
   spouse_paid_user_share_bps: BasisPoints;
+  /**
+   * Rounds what your spouse owes for the shared costs you paid down (toward
+   * zero) to a multiple of this, category by category (100 = whole rands).
+   */
+  user_part_round_down_cents?: Cents;
+  /**
+   * Rounds the amount due down (toward zero) to a multiple of this
+   * (100000 = R1,000); the remainder is written off, not carried forward.
+   */
+  settlement_round_down_cents?: Cents;
 }
 
 export interface PaySchedule {
@@ -187,6 +197,22 @@ export interface Reconciliation {
   carried_forward_cents: Cents;
   /** Required once settled. */
   finalized_at?: IsoTimestamp;
+  /** Shared costs you paid, by category, with your spouse's part of each (absent in older snapshots). */
+  user_part_lines?: ReconciliationLine[];
+  /** Your spouse's part of the shared costs you paid. */
+  user_part_cents?: Cents;
+  /** Your part of the shared costs your spouse paid. */
+  spouse_part_cents?: Cents;
+  /** The delta after settlement rounding: what should change hands. */
+  due_cents?: Cents;
+  /** `delta − due`: the remainder dropped by settlement rounding. */
+  written_off_cents?: Cents;
+}
+
+export interface ReconciliationLine {
+  category: string;
+  paid_cents: Cents;
+  part_cents: Cents;
 }
 
 export interface SavingsGoal {
