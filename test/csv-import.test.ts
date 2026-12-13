@@ -125,7 +125,7 @@ describe("parseStatement (Standard Bank)", () => {
       flag: "",
       amount_cents: 130000,
       tx_type: "IB PAYMENT FROM",
-      description: "JANELLE BOLTON",
+      description: "JORDAN SMITH",
       code: "00379",
     });
     assert.ok(statement.rows.every((row) => !["BRANCH", "ACC-NO", "OPEN", "CLOSE"].includes(row.tx_type)));
@@ -321,9 +321,9 @@ describe("classifyRow", () => {
     });
   });
 
-  it("classifies JANELLE BOLTON inflows as settlements, but not outflows", () => {
-    assert.deepEqual(classify("IB PAYMENT FROM", "JANELLE BOLTON", 130000), { kind: "settlement" });
-    assert.equal(classify("IB PAYMENT TO", "JANELLE BOLTON", -130000), undefined);
+  it("classifies JORDAN SMITH inflows as settlements, but not outflows", () => {
+    assert.deepEqual(classify("IB PAYMENT FROM", "JORDAN SMITH", 130000), { kind: "settlement" });
+    assert.equal(classify("IB PAYMENT TO", "JORDAN SMITH", -130000), undefined);
   });
 
   it("classifies IB TRANSFER as a transfer after stripping times and masks, in any case", () => {
@@ -405,13 +405,13 @@ describe("importStatement", () => {
 
   it("stores the CSV fields, a deterministic id, and the dedupe hash", async () => {
     const { transactions } = await importStatement(CHEQUE_CSV, testLedger(), { accountId: "cheque" });
-    const [settlement] = byDescription(transactions, "JANELLE BOLTON");
+    const [settlement] = byDescription(transactions, "JORDAN SMITH");
     const hash = computeDedupeHash({
       posted_date: "2026-11-02",
       flag: "",
       amount_cents: 130000,
       tx_type: "IB PAYMENT FROM",
-      description: "JANELLE BOLTON",
+      description: "JORDAN SMITH",
       code: "00379",
     });
     assert.deepEqual(settlement, {
@@ -419,7 +419,7 @@ describe("importStatement", () => {
       account_id: "cheque",
       posted_date: "2026-11-02",
       amount_cents: 130000,
-      description_raw: "JANELLE BOLTON",
+      description_raw: "JORDAN SMITH",
       kind: "settlement",
       budget_period: "2026-11",
       source: "csv",

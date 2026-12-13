@@ -16,7 +16,7 @@
 2. **58/42 Reconciliation Model:**
    - User share is 58%; spouse share is 42%.
    - Log 100% of upfront payments made by the user in the personal ledger.
-   - Incoming spouse settlement payments (e.g., `JANELLE BOLTON`) are recorded as reconciliation settlements, not personal income.
+   - Incoming spouse settlement payments (e.g., `JORDAN SMITH`) are recorded as reconciliation settlements, not personal income.
    - Shared costs paid upfront by the spouse are split 50/50. They are not in the user's bank statements, so they are entered by hand as `spouse_expenses`; the user's 50% counts as the user's spending in budget reports.
    - Monthly settlement computes what the spouse owes the user: `Delta = (User_Paid_Shared * 0.42) - (Spouse_Paid_Shared * 0.50) + Brought_Forward`. A negative delta means the user owes the spouse. Shares are stored in `settings.reconciliation` as basis points.
    - Finalizing a period stores a reconciliation snapshot (`status: settled`) with the `settlement` transactions the user picks (incoming positive, payments to the spouse negative); `carried_forward_cents = due − settled`, which opens the next period as `brought_forward_cents`. Periods settle in order, and a settled period is never recomputed. Without rounding settings the delta is rounded once, half away from zero, and the amount due is the delta.
@@ -58,7 +58,7 @@
 - `npm start -- <command>` - Run the built CLI (`dist/cli.js`); `npm run dev -- <command>` runs `src/cli.ts` without building
 
 ## CLI
-- Commands: `init`, `status [period]`, `reconcile [period] [--settle] [--whatsapp]`, `import <file> --account <id>`, `add <kind>`, `trends [year]`, `config [section]`; `fiftyeight help <command>` documents each.
+- Commands: `init`, `status [period]`, `reconcile [period] [--settle] [--whatsapp]`, `import <file> --account <id>`, `add <kind>`, `trends [year]`, `config [section]`; `fiftyeight help <command>` documents each. `README.md` and the user manual `docs/MANUAL.md` describe them too; when a command, option or output changes, update the manual (examples use made-up names, amounts and account numbers, never real ledger data).
 - Ledger path: `--ledger`, then `FIFTYEIGHT_LEDGER`, then `./budget-ledger.json` in the working directory.
 - Global flags: `--period`, `--json` (results on stdout, messages on stderr), `--dry-run` (validate and show changes, never write), `--yes` (no prompts), `--no-color` / `NO_COLOR`.
 - Every write validates the whole ledger, lists the changes, asks `Save? [y/N]` in a terminal, then saves atomically. Without a terminal, or with `--yes`, prompts take safe defaults (unmatched import rows stay unclassified, same-day repeats are kept) and saves go ahead; `reconcile --settle` still requires `--settlement <id>` or `--no-payment`. `config reconciliation --round-share 1 --round-settlement 1000` sets reconciliation rounding (`none` clears either) and lists open periods whose amount due changes; an open `reconcile` suggests the unassigned settlement payments in that period that add up to the amount due. `config schedule add ... --month-override 12=18` and `config schedule override <n> <month>=<day>|<month>=none` manage month overrides. `config account <id> --opening-balance <R> --opening-date <date>` sets an opening by hand; a negative amount needs `=` (`--opening-balance=-1234.50`) because `parseArgs` treats `-1234` as an option.
