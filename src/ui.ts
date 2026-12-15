@@ -178,6 +178,7 @@ function renderBucket(bucket: SpendingBucket, status: PeriodStatus, style: Style
   const rows = categories.map((category) => [
     category.name,
     formatCents(category.cash_cents),
+    category.spouse_part_cents === 0 ? "" : formatCents(category.spouse_part_cents),
     category.spouse_paid_cents === 0 ? "" : formatCents(category.spouse_paid_cents),
     formatCents(category.display_spent_cents),
     category.limit_cents === null ? "" : formatCents(category.limit_cents),
@@ -187,6 +188,7 @@ function renderBucket(bucket: SpendingBucket, status: PeriodStatus, style: Style
   rows.push([
     style.bold("Total"),
     style.bold(formatCents(totals.cash_cents)),
+    totals.spouse_part_cents === 0 ? "" : style.bold(formatCents(totals.spouse_part_cents)),
     "",
     style.bold(formatCents(totals.display_spent_cents)),
     totals.limit_cents === null ? "" : style.bold(formatCents(totals.limit_cents)),
@@ -200,6 +202,7 @@ function renderBucket(bucket: SpendingBucket, status: PeriodStatus, style: Style
         [
           { header: "Category" },
           { header: "Cash paid", align: "right" },
+          { header: "Spouse's part", align: "right" },
           { header: "Spouse paid", align: "right" },
           { header: "Your share", align: "right" },
           { header: "Limit", align: "right" },

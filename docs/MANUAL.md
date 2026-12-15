@@ -333,13 +333,13 @@ Income: R30,000.00 of R30,000.00 expected
 Spending (your share): R10,460.73  ·  cash out of your accounts: R12,857.90
 
 Variable pool
-  Category   Cash paid  Spouse paid  Your share      Limit                     Left
-  Groceries    R850.40    R6,000.00   R3,493.23  R4,000.00  [██████████░░]  R506.77
-  Total        R850.40                R3,493.23  R4,000.00  [██████████░░]  R506.77
+  Category   Cash paid  Spouse's part  Spouse paid  Your share      Limit                     Left
+  Groceries    R850.40        R357.17    R6,000.00   R3,493.23  R4,000.00  [██████████░░]  R506.77
+  Total        R850.40        R357.17                R3,493.23  R4,000.00  [██████████░░]  R506.77
 
 Debt
-  Category    Cash paid  Spouse paid  Your share      Limit                       Left
-  Home loan  R12,000.00                R6,960.00  R8,000.00  [██████████░░]  R1,040.00
+  Category    Cash paid  Spouse's part  Spouse paid  Your share      Limit                       Left
+  Home loan  R12,000.00      R5,040.00                R6,960.00  R8,000.00  [██████████░░]  R1,040.00
   ...
 
 Variable burn: R105.86/day  ·  projected R3,493.23  ·  ended with R506.77 left
@@ -348,6 +348,16 @@ Savings: R0.00 of R3,000.00 (0.0%) [░░░░░░░░░░░░]
 
 Surplus: R19,539.27  ·  savings rate 0.0%
 ```
+
+For each category:
+
+| Column | Meaning |
+|---|---|
+| Cash paid | What left your accounts, solo and shared |
+| Spouse's part | Your spouse's 42% of the shared costs you paid: what they owe you for that category, before any reconciliation rounding |
+| Spouse paid | Shared costs your spouse paid upfront (spouse expenses), in full |
+| Your share | What counts as your spending: solo at 100%, shared you paid at 58%, shared your spouse paid at 50% |
+| Limit, Left | The category's budget limit and what's left of it, compared against your share |
 
 Without a period it shows the period today falls in. The variable burn rate
 projects your day-to-day spending to the end of the period.
