@@ -209,6 +209,8 @@ describe("status", () => {
       "Fixed obligations",
       "Variable pool",
       "Bank fees",
+      "Spouse's part",
+      "R756.00", // groceries: your spouse's 42% of what you paid
       "R1,244.00", // groceries: your share
       "Variable burn: R146.50/day",
       "R109.18/day left for 17 days",

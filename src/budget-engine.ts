@@ -419,6 +419,8 @@ export interface CategoryStatus {
   name: string;
   /** Net paid from your accounts: solo and shared rows at 100%. */
   cash_cents: Cents;
+  /** Your spouse's part of the shared costs you paid (42%), which they owe you. */
+  spouse_part_cents: Cents;
   /** Shared costs your spouse paid upfront (`spouse_expenses`) at 100%. */
   spouse_paid_cents: Cents;
   /** Your share: solo at 100%, shared you paid at 58%, shared your spouse paid at 50%. */
@@ -431,6 +433,7 @@ export interface CategoryStatus {
 
 export interface BucketStatus {
   cash_cents: Cents;
+  spouse_part_cents: Cents;
   spent_cents: Cents;
   display_spent_cents: Cents;
   /** Sum of the bucket's category limits, or `null` when none are set. */
@@ -543,13 +546,15 @@ export function getPeriodStatus(ledger: Ledger, periodId: PeriodId, options: Per
 
   const categories: CategoryStatus[] = [...totals].map(([key, entry]) => {
     const [bucket, categoryId] = key.split("\u0000") as [SpendingBucket, string];
-    const spent = entry.solo + applyBps(entry.shared, userShare) + applyBps(entry.spouse, spousePaidShare);
+    const sharedShare = applyBps(entry.shared, userShare);
+    const spent = entry.solo + sharedShare + applyBps(entry.spouse, spousePaidShare);
     const limit = budget?.category_limits[categoryId] ?? null;
     return {
       bucket,
       category_id: categoryId,
       name: categoriesById.get(categoryId)?.name ?? categoryId,
       cash_cents: entry.solo + entry.shared,
+      spouse_part_cents: entry.shared - sharedShare,
       spouse_paid_cents: entry.spouse,
       spent_cents: spent,
       display_spent_cents: Math.max(0, spent),
@@ -572,6 +577,7 @@ export function getPeriodStatus(ledger: Ledger, periodId: PeriodId, options: Per
       const limit = limits.length === 0 ? null : limits.reduce((sum, cents) => sum + cents, 0);
       const status: BucketStatus = {
         cash_cents: members.reduce((sum, category) => sum + category.cash_cents, 0),
+        spouse_part_cents: members.reduce((sum, category) => sum + category.spouse_part_cents, 0),
         spent_cents: spent,
         display_spent_cents: Math.max(0, spent),
         limit_cents: limit,

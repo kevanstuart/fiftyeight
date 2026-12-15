@@ -65,6 +65,7 @@ describe("getPeriodStatus", () => {
       category_id: "groceries",
       name: "Groceries",
       cash_cents: 180_000,
+      spouse_part_cents: 75_600, // 42% of 180 000
       spouse_paid_cents: 40_000,
       spent_cents: 124_400, // 58% of 180 000 + 50% of 40 000
       display_spent_cents: 124_400,
@@ -72,6 +73,13 @@ describe("getPeriodStatus", () => {
       remaining_cents: 175_600,
       over_limit: false,
     });
+  });
+
+  it("gives your spouse's part only of shared costs you paid, not solo ones", () => {
+    assert.equal(category("shared_fixed")?.spouse_part_cents, 42_000); // 42% of 100 000
+    assert.equal(category("pharmacy")?.spouse_part_cents, 0); // paid by your spouse
+    assert.equal(category("bank_fees")?.spouse_part_cents, 0);
+    assert.equal(status.buckets.fixed.spouse_part_cents, 42_000);
   });
 
   it("buckets spouse-paid costs by their category's pillar", () => {
@@ -88,6 +96,7 @@ describe("getPeriodStatus", () => {
   it("totals buckets by pillar, with fees separate", () => {
     assert.deepEqual(status.buckets.variable, {
       cash_cents: 260_000,
+      spouse_part_cents: 75_600,
       spent_cents: 234_400,
       display_spent_cents: 234_400,
       limit_cents: 420_000,
