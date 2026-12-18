@@ -180,6 +180,71 @@ describe("init", () => {
   });
 });
 
+describe("transactions", () => {
+  it("shows the newest rows with a footer counting and totalling every match", async () => {
+    const result = await run(["transactions", "--account", "credit_card", "-n", "2", "--ledger", await ledgerFile()]);
+    assert.equal(result.code, 0, result.stderr);
+    const lines = result.stdout.split("\n");
+    assert.match(lines[0]!, /^Posted\s+Account\s+Amount\s+Kind\s+Category\s+Split\s+Period\s+Description\s+Id$/);
+    assert.match(lines[1]!, /^2027-01-06\s+credit_card\s+R3,000\.00\s+transfer\s+2027-01\s+CARD-PAYMENT-IN \(manual\)\s+card-payment-in$/);
+    assert.match(lines[2]!, /^2027-01-06\s+credit_card\s+R200\.00\s+expense\s+Groceries\s+shared\s+2027-01\s+GROCERIES-REFUND/);
+    assert.equal(lines.at(-1), "Showing the newest 2 of 4 transactions; total of all 4: R900.00");
+  });
+
+  it("shows every row in a period, and marks only manual rows", async () => {
+    const ledger = engineLedger();
+    for (const transaction of ledger.transactions) {
+      if (transaction.id !== "salary") {
+        transaction.source = "csv";
+      }
+    }
+    const result = await run(["transactions", "--period", "2027-01", "--ledger", await ledgerFile(ledger)]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /13 transactions, total R47,025\.00$/);
+    assert.equal(result.stdout.match(/\(manual\)/g)?.length, 1);
+    assert.match(result.stdout, /SALARY \(manual\)/);
+  });
+
+  it("defaults to the newest 20", async () => {
+    const ledger = engineLedger();
+    for (let i = 0; i < 25; i++) {
+      ledger.transactions.push({ ...ledger.transactions[3]!, id: `petrol-${i}`, description_raw: `PETROL ${i}` });
+    }
+    const result = await run(["transactions", "--ledger", await ledgerFile(ledger)]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Showing the newest 20 of 38 transactions/);
+  });
+
+  it("prints the shown rows as stored with --json", async () => {
+    const result = await run(["transactions", "--search", "groceries", "--json", "--ledger", await ledgerFile()]);
+    assert.equal(result.code, 0, result.stderr);
+    const rows = JSON.parse(result.stdout) as { id: string; amount_cents: number }[];
+    assert.deepEqual(rows.map((row) => [row.id, row.amount_cents]), [["groceries-refund", 20_000], ["groceries", -200_000]]);
+  });
+
+  it("says when nothing matches", async () => {
+    const result = await run(["transactions", "--kind", "fee", "--account", "credit_card", "--ledger", await ledgerFile()]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "No matching transactions.");
+  });
+
+  it("rejects bad filters with exit code 2", async () => {
+    const file = await ledgerFile();
+    for (const args of [
+      ["--account", "savings"],
+      ["--kind", "spending"],
+      ["--split", "half"],
+      ["--category", "nope"],
+      ["--period", "2027-13"],
+      ["-n", "0"],
+      ["-n", "five"],
+      ["extra"],
+    ]) {
+      assert.equal((await run(["transactions", ...args, "--ledger", file])).code, 2, args.join(" "));
+    }
+  });
+});
+
 describe("status", () => {
   const periodOn = async (file: string, now: Date) => {
     const result = await run(["status", "--ledger", file, "--json"], { now });

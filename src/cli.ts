@@ -13,6 +13,7 @@ import {
   checkStatementBalance,
   divideRounded,
   findPeriodMismatches,
+  findTransactions,
   getPeriodStatus,
   setAccountOpening,
 } from "./budget-engine.ts";
@@ -68,6 +69,7 @@ import {
   renderSettlementChoices,
   renderWhatsApp,
   renderStatus,
+  renderTransactions,
   renderTrends,
   renderUnpairedTransfers,
 } from "./ui.ts";
@@ -119,6 +121,7 @@ Commands:
   reconcile [period]           58/42 reconciliation; --settle to finalize
   import <file> --account <id> Import a Standard Bank CSV statement
   add <kind>                   Add a transaction, spouse expense or valuation
+  transactions                 List transactions, newest first, with filters
   trends [year]                Calendar and Mar–Feb year trends, balances and holdings
   config [section]             Show or change settings
   help [command]               Help for a command
@@ -193,6 +196,24 @@ Kinds: expense, income, savings, fee, transfer, settlement, spouse-expense, valu
   --notes <text>
 
   add valuation <holding> --value <R> [--date YYYY-MM-DD]`,
+  transactions: `Usage: fiftyeight transactions [--account <id>] [--period <YYYY-MM>] [--category <id>]
+                               [--kind <kind>] [--split solo|shared] [--search <text>] [-n <count>] [--json]
+
+Lists transactions newest first (by posted date). Filters combine. Without
+--period it shows the newest 20; with --period, every row in that period.
+The footer counts and totals every match. Rows added by hand are marked
+(manual): a later import of the same row adds it again.
+
+  --account <id>       Only this account
+  --period <YYYY-MM>   Only this budget period
+  --category <id>      Only this category
+  --kind <kind>        income, expense, savings, transfer, settlement or fee
+  --split solo|shared  Only solo or shared expenses
+  --search <text>      Text in the type, description or notes (ignoring case)
+  -n, --last <count>   Show at most this many (the newest)
+
+  e.g. fiftyeight transactions --account cheque -n 5
+       fiftyeight transactions --category eating_out --period 2027-01`,
   trends: `Usage: fiftyeight trends [year] [--json]
 
 Month-by-month figures for the calendar year and the Mar–Feb year ending in
@@ -279,6 +300,8 @@ const OPTIONS = {
   "month-override": { type: "string", multiple: true },
   "trust-closing": { type: "boolean" },
   pillar: { type: "string" },
+  search: { type: "string" },
+  last: { type: "string", short: "n" },
 } as const;
 
 type Values = Record<string, string | boolean | string[] | undefined>;
@@ -563,6 +586,7 @@ const COMMANDS: Record<string, Command> = {
   reconcile: runReconcile,
   import: runImport,
   add: runAdd,
+  transactions: runTransactions,
   trends: runTrends,
   config: runConfig,
 };
@@ -1010,6 +1034,35 @@ async function addValuation(ctx: Context, ledger: Ledger): Promise<void> {
   holding.valuations.sort((a, b) => a.date.localeCompare(b.date));
   if (ctx.json) printJson(ctx, { holding_id: holdingId, date, value_cents: value });
   await commit(ctx, updated, [`Value ${holding.name} at ${formatCents(value)} on ${date}`]);
+}
+
+const DEFAULT_TRANSACTION_COUNT = 20;
+
+async function runTransactions(ctx: Context): Promise<void> {
+  if (ctx.positionals.length > 1) throw new UsageError(`Unexpected argument "${ctx.positionals[1]}"`);
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const account = ctx.str("account");
+  const kind = ctx.str("kind");
+  const split = ctx.str("split");
+  const category = ctx.str("category");
+  const period = periodArgument(ctx, undefined);
+  const lastText = ctx.str("last");
+  let last: number | undefined;
+  if (lastText !== undefined) {
+    last = Number(lastText);
+    if (!/^\d+$/.test(lastText) || last < 1) throw new UsageError(`Invalid -n "${lastText}", expected a whole number from 1`);
+  }
+  const matches = findTransactions(ledger, {
+    ...(account !== undefined && { account: oneOf(account, ACCOUNT_IDS, "account") }),
+    ...(period !== undefined && { period }),
+    ...(category !== undefined && { category: requireCategory(ledger, category) }),
+    ...(kind !== undefined && { kind: oneOf(kind, TRANSACTION_KINDS, "kind") }),
+    ...(split !== undefined && { split: oneOf(split, SPLITS, "split") }),
+    ...(ctx.str("search") !== undefined && { search: ctx.str("search")! }),
+  });
+  const shown = Math.min(matches.length, last ?? (period === undefined ? DEFAULT_TRANSACTION_COUNT : matches.length));
+  if (ctx.json) printJson(ctx, matches.slice(0, shown));
+  else ctx.out(renderTransactions(matches, shown, ledger, ctx.style));
 }
 
 async function runTrends(ctx: Context): Promise<void> {

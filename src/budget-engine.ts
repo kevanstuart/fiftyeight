@@ -21,7 +21,9 @@ import type {
   Ledger,
   PeriodId,
   Pillar,
+  Split,
   Transaction,
+  TransactionKind,
 } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -63,6 +65,38 @@ export function todayUtc(): IsoDate {
 /** A transaction's stored period is authoritative: the resolver set it, or the user overrode it. */
 export function transactionsInPeriod(ledger: Ledger, periodId: PeriodId): Transaction[] {
   return ledger.transactions.filter((transaction) => transaction.budget_period === periodId);
+}
+
+export interface TransactionFilter {
+  account?: AccountId;
+  period?: PeriodId;
+  category?: string;
+  kind?: TransactionKind;
+  split?: Split;
+  /** Text in the type, description or notes, ignoring case and spacing. */
+  search?: string;
+}
+
+/** Transactions matching every filter given, newest first (by posted date, then the latest added). */
+export function findTransactions(ledger: Ledger, filter: TransactionFilter = {}): Transaction[] {
+  const squash = (text: string) => text.replace(/\s+/g, " ").trim().toUpperCase();
+  const needle = filter.search === undefined ? undefined : squash(filter.search);
+  return ledger.transactions
+    .map((transaction, index) => ({ transaction, index }))
+    .filter(({ transaction }) => {
+      if (filter.account !== undefined && transaction.account_id !== filter.account) return false;
+      if (filter.period !== undefined && transaction.budget_period !== filter.period) return false;
+      if (filter.category !== undefined && transaction.category !== filter.category) return false;
+      if (filter.kind !== undefined && transaction.kind !== filter.kind) return false;
+      if (filter.split !== undefined && transaction.split !== filter.split) return false;
+      if (needle !== undefined && needle !== "") {
+        const haystack = squash([transaction.tx_type ?? "", transaction.description_raw, transaction.notes ?? ""].join(" "));
+        if (!haystack.includes(needle)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => b.transaction.posted_date.localeCompare(a.transaction.posted_date) || b.index - a.index)
+    .map(({ transaction }) => transaction);
 }
 
 export interface PeriodMismatch {

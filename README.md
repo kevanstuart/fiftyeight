@@ -59,6 +59,7 @@ The ledger is `./budget-ledger.json`. Use `--ledger <path>` or set
 | `reconcile [period]` | The 58/42 reconciliation; `--settle` finalizes it, `--whatsapp` prints a chat summary |
 | `import <file> --account <id>` | Import a Standard Bank CSV statement |
 | `add <kind>` | Add a transaction, a spouse expense or a valuation by hand |
+| `transactions` | List transactions newest first, filtered by account, period, category, kind or text |
 | `trends [year]` | Month-by-month figures, account balances and holdings |
 | `config [section]` | Show or change accounts, schedules, budgets, categories, rules and rounding |
 | `help [command]` | Help for a command |

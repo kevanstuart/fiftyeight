@@ -6,6 +6,7 @@
 import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
 import type { BucketStatus, PeriodStatus, SpendingBucket, StatementBalanceCheck, TransferGroup } from "./budget-engine.ts";
+import { matchText } from "./csv-import.ts";
 import type { ImportRow, ImportSummary } from "./csv-import.ts";
 import { parseIsoDate } from "./dates.ts";
 import type { HoldingsReport, TrendFigures, TrendReport } from "./reporting.ts";
@@ -361,6 +362,69 @@ export function renderWhatsApp(reconciliation: Reconciliation, ledger: Pick<Ledg
     ...lines.map((line) => `${names.get(line.category) ?? line.category}: ${formatPlainAmount(line.part_cents)}`),
     `TOTAL: ${formatPlainAmount(userPart)}`,
     `DIFF: ${formatPlainAmount(reconciliation.due_cents ?? reconciliation.delta_cents)}`,
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+
+const DESCRIPTION_WIDTH = 48;
+
+/** Type and description without times and account masks, as rules see them. */
+function transactionText(transaction: Transaction): string {
+  const text = matchText({ tx_type: transaction.tx_type ?? "", description: transaction.description_raw }) || "–";
+  return text.length > DESCRIPTION_WIDTH ? `${text.slice(0, DESCRIPTION_WIDTH - 1)}…` : text;
+}
+
+/**
+ * The newest-first list from `findTransactions`, showing the first `shown`.
+ * The footer counts and totals every match, not just the rows shown.
+ */
+export function renderTransactions(
+  matches: readonly Transaction[],
+  shown: number,
+  ledger: Pick<Ledger, "categories">,
+  style: Style,
+): string {
+  if (matches.length === 0) return "No matching transactions.";
+  const names = new Map(ledger.categories.map((category) => [category.id, category.name]));
+  const rows = matches.slice(0, shown).map((transaction) => {
+    const amount = formatCents(transaction.amount_cents);
+    return [
+      transaction.posted_date,
+      transaction.account_id,
+      transaction.amount_cents < 0 ? amount : style.green(amount),
+      transaction.kind,
+      transaction.category === undefined ? "" : (names.get(transaction.category) ?? transaction.category),
+      transaction.split ?? "",
+      transaction.budget_period,
+      transactionText(transaction) + (transaction.source === "manual" ? ` ${style.yellow("(manual)")}` : ""),
+      style.dim(transaction.id),
+    ];
+  });
+  const total = formatCents(matches.reduce((sum, transaction) => sum + transaction.amount_cents, 0));
+  const count = matches.length === 1 ? "1 transaction" : `${matches.length} transactions`;
+  const footer =
+    shown < matches.length
+      ? `Showing the newest ${shown} of ${count}; total of all ${matches.length}: ${total}`
+      : `${count}, total ${total}`;
+  return [
+    table(
+      [
+        { header: "Posted" },
+        { header: "Account" },
+        { header: "Amount", align: "right" },
+        { header: "Kind" },
+        { header: "Category" },
+        { header: "Split" },
+        { header: "Period" },
+        { header: "Description" },
+        { header: "Id" },
+      ],
+      rows,
+    ),
+    "",
+    footer,
   ].join("\n");
 }
 

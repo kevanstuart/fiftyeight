@@ -362,6 +362,12 @@ For each category:
 Without a period it shows the period today falls in. The variable burn rate
 projects your day-to-day spending to the end of the period.
 
+To see the rows behind a figure, list them with `transactions`:
+
+```sh
+fiftyeight transactions --category groceries --period 2026-11
+```
+
 ### 4. Reconcile
 
 ```sh
@@ -666,6 +672,53 @@ fiftyeight add settlement --amount 1000 --description "Paid back" --outgoing
 fiftyeight add valuation retirement_fund --value 250000 --date 2026-12-31
 ```
 
+An import doesn't recognise rows you added by hand, so adding a row that will
+also be on a statement you import counts it twice. Use `add` for money that
+never appears on an imported statement (cash, an account you don't import, a
+correction). `transactions` marks hand-added rows `(manual)`.
+
+### `transactions`
+
+```
+fiftyeight transactions [--account <id>] [--period <YYYY-MM>] [--category <id>]
+                        [--kind <kind>] [--split solo|shared] [--search <text>] [-n <count>] [--json]
+```
+
+Lists transactions newest first, by posted date. Filters combine. Without
+`--period` it shows the newest 20; with `--period`, every row in that period.
+
+| Option | Meaning |
+|---|---|
+| `--account <id>` | Only this account |
+| `--period <YYYY-MM>` | Only this budget period |
+| `--category <id>` | Only this category |
+| `--kind <kind>` | Only this kind: `income`, `expense`, `savings`, `transfer`, `settlement` or `fee` |
+| `--split solo\|shared` | Only solo or shared expenses |
+| `--search <text>` | Text in the type, description or notes, ignoring case |
+| `-n`, `--last <count>` | Show at most this many (the newest) |
+
+```sh
+fiftyeight transactions --account cheque -n 4
+```
+
+```
+Posted      Account     Amount  Kind        Category   Split   Period   Description                   Id
+2026-11-10  cheque   R2,000.00  settlement                     2026-11  IB PAYMENT FROM JORDAN SMITH  sb-77bc389bc462ba08-1
+2026-11-06  cheque    -R120.00  expense     Parking    solo    2026-11  PARKING (manual)              m-93feef2a
+2026-11-05  cheque    -R850.40  expense     Groceries  shared  2026-11  POS PURCHASE CORNER GROCER    sb-5563177ed565570c-1
+2026-11-02  cheque      -R7.50  fee         Bank fees          2026-11  FEE MONTHLY FEE               sb-96ade2d885b51aca-1
+
+Showing the newest 4 of 6 transactions; total of all 6: R19,022.10
+```
+
+- The description is the statement's type and description, cleaned the way
+  rules see them: times and masked account numbers removed.
+- The footer counts and totals **every** match, not only the rows shown. Money
+  in is positive and money out negative.
+- The id is what `reconcile --settle --settlement <id>` takes, and what to
+  look for when editing a row in the ledger file.
+- `--json` prints the rows shown, exactly as stored.
+
 ### `trends`
 
 ```
@@ -757,7 +810,8 @@ text, and that leading and trailing spaces in the match are trimmed.
 
 ### A row is in the wrong category or period
 
-The CLI has no command to edit a transaction. Edit it in the ledger file (see
+The CLI has no command to edit a transaction. Find its id with
+`fiftyeight transactions --search <text>`, then edit it in the ledger file (see
 below). For the period, set `budget_period` on the row; a stored period always
 wins.
 
