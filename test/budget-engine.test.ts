@@ -8,6 +8,7 @@ import {
   deriveAccountBalance,
   divideRounded,
   findPeriodMismatches,
+  findTransactions,
   getPeriodStatus,
   listPeriods,
   ratioBps,
@@ -47,6 +48,55 @@ describe("engineLedger fixture", () => {
   it("passes ledger validation", async () => {
     const result = await validateLedger(engineLedger());
     assert.equal(result.ok, true, JSON.stringify(result));
+  });
+});
+
+describe("findTransactions", () => {
+  const ids = (filter: Parameters<typeof findTransactions>[1] = {}, ledger = engineLedger()) =>
+    findTransactions(ledger, filter).map((transaction) => transaction.id);
+
+  it("lists newest first by posted date, then the latest added", () => {
+    assert.deepEqual(ids(), [
+      "settlement",
+      "card-payment-in",
+      "groceries-refund",
+      "home-withdrawal",
+      "card-payment-out",
+      "sweep",
+      "retirement",
+      "fee",
+      "levy",
+      "streaming",
+      "petrol",
+      "groceries",
+      "salary",
+    ]);
+  });
+
+  it("filters by account, kind, category and split, combined", () => {
+    assert.deepEqual(ids({ account: "credit_card" }), ["card-payment-in", "groceries-refund", "streaming", "groceries"]);
+    assert.deepEqual(ids({ kind: "transfer", account: "cheque" }), ["home-withdrawal", "card-payment-out", "sweep"]);
+    assert.deepEqual(ids({ category: "groceries", split: "shared" }), ["groceries-refund", "groceries"]);
+    assert.deepEqual(ids({ split: "solo", account: "cheque" }), ["petrol"]);
+  });
+
+  it("filters by stored period", () => {
+    const ledger = engineLedger();
+    ledger.transactions.find((transaction) => transaction.id === "salary")!.budget_period = "2026-12";
+    assert.deepEqual(ids({ period: "2026-12" }, ledger), ["salary"]);
+    assert.equal(ids({ period: "2027-01" }, ledger).length, 12);
+    assert.deepEqual(ids({ period: "2027-02" }, ledger), []);
+  });
+
+  it("searches type, description and notes, ignoring case and spacing", () => {
+    const ledger = engineLedger();
+    const levy = ledger.transactions.find((transaction) => transaction.id === "levy")!;
+    levy.tx_type = "DEBIT   ORDER";
+    levy.notes = "Body corporate";
+    assert.deepEqual(ids({ search: "card-payment" }, ledger), ["card-payment-in", "card-payment-out"]);
+    assert.deepEqual(ids({ search: "debit order" }, ledger), ["levy"]);
+    assert.deepEqual(ids({ search: "BODY corporate" }, ledger), ["levy"]);
+    assert.equal(ids({ search: "  " }, ledger).length, 13);
   });
 });
 
