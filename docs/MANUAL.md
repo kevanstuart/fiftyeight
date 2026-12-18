@@ -675,7 +675,8 @@ fiftyeight add valuation retirement_fund --value 250000 --date 2026-12-31
 An import doesn't recognise rows you added by hand, so adding a row that will
 also be on a statement you import counts it twice. Use `add` for money that
 never appears on an imported statement (cash, an account you don't import, a
-correction). `transactions` marks hand-added rows `(manual)`.
+correction). `transactions` marks hand-added rows `(manual)`, and `remove`
+deletes one before you import the statement that has it.
 
 ### `transactions`
 
@@ -718,6 +719,84 @@ Showing the newest 4 of 6 transactions; total of all 6: R19,022.10
 - The id is what `reconcile --settle --settlement <id>` takes, and what to
   look for when editing a row in the ledger file.
 - `--json` prints the rows shown, exactly as stored.
+
+### `edit`
+
+```
+fiftyeight edit <id>... [--kind <kind>] [--category <id>] [--split solo|shared]
+                        [--period <YYYY-MM>|auto] [--notes <text>|none] [--counterparty <id>|none]
+                        [--amount <R>] [--date <YYYY-MM-DD>] [--description <text>] [--save-rule <match>]
+```
+
+Changes one or more transactions. Find ids with `transactions`.
+
+```sh
+fiftyeight transactions --search pizza
+fiftyeight edit sb-542c397285eec61f-1 --category eating_out --split solo --save-rule "PIZZA PLACE"
+```
+
+```
+2026-11 (open): amount due R5,573.57 → R5,397.17
+Changes:
+  - Edit sb-542c397285eec61f-1 (2026-11-08, POS PURCHASE PIZZA PLACE): category groceries → eating_out, split shared → solo
+  - Add rule 3: "PIZZA PLACE" → expense (eating_out)
+```
+
+| Option | Meaning |
+|---|---|
+| `--kind`, `--category`, `--split` | Reclassify the row |
+| `--period <YYYY-MM>` | Move the row to another budget period; `auto` goes back to the period its date falls in |
+| `--notes <text>` | Add or replace notes; `none` clears them |
+| `--counterparty <id>` | Transfers only: the other account; `none` clears it |
+| `--amount`, `--date`, `--description` | Rows added by hand only. A new date also moves the row to that date's period unless `--period` is given |
+| `--save-rule <match>` | Save the new classification as a rule (one id at a time) |
+
+- **The sign of an amount never changes.** Money in stays money in, so an
+  incoming payment reclassified as an expense becomes a **refund** of that
+  category. That's how to record your spouse paying you back their share of a
+  one-off cost.
+- **Changing the kind** drops what the new kind doesn't have (a split once a
+  row stops being an expense) and needs what it does. In a terminal you're
+  asked; otherwise pass `--category` or `--split`.
+- **Imported rows** keep what the bank recorded: their date, amount and text
+  can't change, which also keeps duplicate detection working.
+- **Transfers:** a row changed into a transfer starts a one-sided transfer
+  (give `--counterparty` if you know the other account). A transfer paired
+  with a row in another account can't stop being a transfer or change its
+  counterparty.
+- **`--save-rule`** saves the kind, category, split and direction (from the
+  row's sign) as a rule. It goes just above the first rule that already
+  matches the row, which is usually the rule that got it wrong, so the next
+  import gets it right. The match text must match the row.
+- **Reconciliations:** a settled reconciliation is a snapshot, so these are
+  refused:
+  - changing the kind, split, category, amount or period of a **shared**
+    expense in a settled period, or making a row shared in one;
+  - moving a shared expense into a settled period;
+  - changing the kind or amount of a settlement a reconciliation uses.
+
+  Solo rows and notes in settled periods can still change. When an edit changes
+  an **open** period's reconciliation, the new amount due is listed before
+  saving.
+
+### `remove`
+
+```
+fiftyeight remove <id>...
+```
+
+Removes rows you added by hand, typically before importing a statement that has
+the same row:
+
+```
+Changes:
+  - Remove m-893ea0fa (2026-11-12, PARKING), -R300.00
+```
+
+Imported rows can't be removed, because the next import of that statement would
+add them back; reclassify them with `edit` instead. Settlements a
+reconciliation uses, and shared expenses in a settled period, can't be removed
+either.
 
 ### `trends`
 
@@ -810,23 +889,34 @@ text, and that leading and trailing spaces in the match are trimmed.
 
 ### A row is in the wrong category or period
 
-The CLI has no command to edit a transaction. Find its id with
-`fiftyeight transactions --search <text>`, then edit it in the ledger file (see
-below). For the period, set `budget_period` on the row; a stored period always
-wins.
+Find its id with `fiftyeight transactions --search <text>`, then change it with
+`edit`:
+
+```sh
+fiftyeight edit <id> --category eating_out --split solo
+fiftyeight edit <id> --period 2027-01
+```
+
+Add `--save-rule <match>` so the next import classifies it correctly. If the
+row is a shared expense in a settled period, it can't change; see [A shared
+cost turned up after settling](#a-shared-cost-turned-up-after-settling).
 
 ### Transactions would fall in another period
 
 After a pay schedule change, the CLI lists transactions the new schedules
-would put in a different period. They keep their stored period. Edit
-`budget_period` on any that should move.
+would put in a different period. They keep their stored period. Move any that
+should follow the new schedule with `fiftyeight edit <id> --period auto`.
 
 ### A shared cost turned up after settling
 
-A settled period is never recalculated. Add the cost to the next open period
-instead (`--period 2027-01` when adding it by hand, or edit `budget_period`).
+A settled period is never recalculated. Count the cost in the next open period
+instead: `fiftyeight edit <id> --period 2027-01` for an imported row, or
+`--period 2027-01` when adding it by hand.
 
 ### Editing the ledger by hand
+
+`edit` and `remove` cover transactions. For anything else (savings goals,
+debts, holdings, spouse expenses):
 
 1. Back it up first: `cp budget-ledger.json private/budget-ledger.backup-$(date +%F).json`
 2. Edit the JSON.

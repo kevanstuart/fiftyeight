@@ -20,6 +20,8 @@ import {
 import { classifyRow, cleanDescription, importStatement, parseAmountCents, StatementBalanceError } from "./csv-import.ts";
 import type { Classification, ImportOptions, ImportSummary } from "./csv-import.ts";
 import { addMonths, isIsoDate, isPeriodId, toIsoDate, toPeriodId } from "./dates.ts";
+import { EditError, editTransactions, missingFields, removeTransactions, saveRuleFor } from "./edit.ts";
+import type { TransactionChanges } from "./edit.ts";
 import { createLedger, LedgerNotFoundError, LedgerValidationError, loadLedger, saveLedger, validateLedger } from "./ledger.ts";
 import { PayScheduleGapError, resolveBudgetPeriod, resolveTransactionPeriod } from "./pay-cycle.ts";
 import {
@@ -122,6 +124,8 @@ Commands:
   import <file> --account <id> Import a Standard Bank CSV statement
   add <kind>                   Add a transaction, spouse expense or valuation
   transactions                 List transactions, newest first, with filters
+  edit <id>...                 Change a transaction's kind, category, split, period or notes
+  remove <id>...               Remove transactions you added by hand
   trends [year]                Calendar and Mar–Feb year trends, balances and holdings
   config [section]             Show or change settings
   help [command]               Help for a command
@@ -214,6 +218,31 @@ The footer counts and totals every match. Rows added by hand are marked
 
   e.g. fiftyeight transactions --account cheque -n 5
        fiftyeight transactions --category eating_out --period 2027-01`,
+  edit: `Usage: fiftyeight edit <id>... [--kind <kind>] [--category <id>] [--split solo|shared]
+                            [--period <YYYY-MM>|auto] [--notes <text>|none] [--counterparty <id>|none]
+                            [--amount <R>] [--date <YYYY-MM-DD>] [--description <text>] [--save-rule <match>]
+
+Changes one or more transactions (ids from "fiftyeight transactions"). The sign
+of an amount never changes, so money in reclassified as an expense is a refund.
+Changing the kind drops fields the new kind doesn't have and needs any it does
+(asked for in a terminal).
+
+  --period auto        Go back to the period the date falls in
+  --counterparty <id>  Transfers only: the other account
+  --amount, --date, --description
+                       Rows added by hand only; imported rows keep what the
+                       bank recorded
+  --save-rule <match>  Save the new classification as a rule (one id only),
+                       placed above the first rule that matches the row
+
+Shared expenses in a settled period, and settlements a reconciliation uses,
+can't change in ways that would alter the settled reconciliation. Changes to
+an open period's reconciliation are listed before saving.`,
+  remove: `Usage: fiftyeight remove <id>...
+
+Removes transactions you added by hand, e.g. before importing a statement that
+has the same row. Imported rows can't be removed (the next import would add
+them back); edit them instead.`,
   trends: `Usage: fiftyeight trends [year] [--json]
 
 Month-by-month figures for the calendar year and the Mar–Feb year ending in
@@ -302,6 +331,7 @@ const OPTIONS = {
   pillar: { type: "string" },
   search: { type: "string" },
   last: { type: "string", short: "n" },
+  "save-rule": { type: "string" },
 } as const;
 
 type Values = Record<string, string | boolean | string[] | undefined>;
@@ -587,6 +617,8 @@ const COMMANDS: Record<string, Command> = {
   import: runImport,
   add: runAdd,
   transactions: runTransactions,
+  edit: runEdit,
+  remove: runRemove,
   trends: runTrends,
   config: runConfig,
 };
@@ -1063,6 +1095,108 @@ async function runTransactions(ctx: Context): Promise<void> {
   const shown = Math.min(matches.length, last ?? (period === undefined ? DEFAULT_TRANSACTION_COUNT : matches.length));
   if (ctx.json) printJson(ctx, matches.slice(0, shown));
   else ctx.out(renderTransactions(matches, shown, ledger, ctx.style));
+}
+
+function idArguments(ctx: Context, ledger: Ledger, command: string): string[] {
+  const ids = ctx.positionals.slice(1);
+  if (ids.length === 0) throw new UsageError(`${command} needs at least one transaction id (see "fiftyeight transactions")`);
+  const known = new Set(ledger.transactions.map((transaction) => transaction.id));
+  const unknown = ids.filter((id) => !known.has(id));
+  if (unknown.length > 0) throw new UsageError(`No transaction with id ${unknown.map((id) => `"${id}"`).join(", ")}`);
+  return ids;
+}
+
+/** Lists open periods whose amount due differs between `before` and `after`. */
+function reportReconciliationChanges(ctx: Context, before: Ledger, after: Ledger, periods: Iterable<PeriodId>): void {
+  const settled = new Set(before.reconciliations.filter((r) => r.status === "settled").map((r) => r.period_id));
+  for (const period of [...new Set(periods)].sort()) {
+    if (settled.has(period)) continue;
+    const was = computeReconciliation(before, period);
+    const now = computeReconciliation(after, period);
+    const [wasDue, nowDue] = [was.due_cents ?? was.delta_cents, now.due_cents ?? now.delta_cents];
+    if (wasDue !== nowDue) ctx.info(`${period} (open): amount due ${formatCents(wasDue)} → ${formatCents(nowDue)}`);
+  }
+}
+
+async function runEdit(ctx: Context): Promise<void> {
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const ids = idArguments(ctx, ledger, "edit");
+  const changes: TransactionChanges = {};
+  const kind = ctx.str("kind");
+  const category = ctx.str("category");
+  const split = ctx.str("split");
+  const period = ctx.str("period");
+  const notes = ctx.str("notes");
+  const counterparty = ctx.str("counterparty");
+  const amount = ctx.str("amount");
+  const date = ctx.str("date");
+  const description = ctx.str("description");
+  const saveRule = ctx.str("save-rule");
+  if (kind !== undefined) changes.kind = oneOf(kind, TRANSACTION_KINDS, "kind");
+  if (category !== undefined) changes.category = requireCategory(ledger, category);
+  if (split !== undefined) changes.split = oneOf(split, SPLITS, "split");
+  if (period !== undefined) {
+    if (period !== "auto" && !isPeriodId(period)) throw new UsageError(`Invalid --period "${period}", expected YYYY-MM or auto`);
+    changes.period = period;
+  }
+  if (notes !== undefined) changes.notes = notes === "none" ? null : notes;
+  if (counterparty !== undefined) {
+    changes.counterparty = counterparty === "none" ? null : oneOf(counterparty, ACCOUNT_IDS, "counterparty");
+  }
+  if (amount !== undefined) changes.amount_cents = parsePositiveAmount(amount, "--amount");
+  if (date !== undefined) changes.date = parseDate(date, "--date");
+  if (description !== undefined) {
+    if (description.trim() === "") throw new UsageError("--description can't be empty");
+    changes.description = description;
+  }
+  if (Object.keys(changes).length === 0 && saveRule === undefined) {
+    throw new UsageError('edit needs a change, e.g. --category <id> (see "fiftyeight help edit")');
+  }
+  if (saveRule !== undefined && ids.length !== 1) throw new UsageError("--save-rule works with one transaction id at a time");
+
+  // In a terminal, ask for anything the new kind needs; otherwise editTransactions reports it.
+  if (ctx.interactive) {
+    const byId = new Map(ledger.transactions.map((transaction) => [transaction.id, transaction]));
+    const missing = new Set(ids.flatMap((id) => missingFields(byId.get(id)!, changes)));
+    if (missing.has("category")) changes.category = await ctx.prompter().choose("Category?", categoryChoices(ledger));
+    if (missing.has("split")) {
+      changes.split = await ctx.prompter().choose("Split?", SPLITS.map((value) => ({ value, label: value })), "solo");
+    }
+  }
+
+  let result;
+  try {
+    result = editTransactions(ledger, ids, changes);
+  } catch (error) {
+    if (error instanceof EditError && error.usage) throw new UsageError(error.message);
+    throw error;
+  }
+  const lines = [...result.changes];
+  if (saveRule !== undefined) {
+    const edited = result.ledger.transactions.find((transaction) => transaction.id === ids[0])!;
+    const position = saveRuleFor(result.ledger, edited, saveRule);
+    lines.push(`Add rule ${position}: "${saveRule}" → ${edited.kind}${edited.category === undefined ? "" : ` (${edited.category})`}`);
+  }
+  if (lines.length === 0) {
+    ctx.info("Nothing to change: the transaction(s) already have those values.");
+    return;
+  }
+  const periods = ids.flatMap((id) =>
+    [ledger, result.ledger].map((l) => l.transactions.find((transaction) => transaction.id === id)!.budget_period),
+  );
+  reportReconciliationChanges(ctx, ledger, result.ledger, periods);
+  if (ctx.json) printJson(ctx, result.ledger.transactions.filter((transaction) => ids.includes(transaction.id)));
+  await commit(ctx, result.ledger, lines);
+}
+
+async function runRemove(ctx: Context): Promise<void> {
+  const ledger = await loadLedger(ctx.ledgerPath);
+  const ids = idArguments(ctx, ledger, "remove");
+  const result = removeTransactions(ledger, ids);
+  const periods = ledger.transactions.filter((transaction) => ids.includes(transaction.id)).map((t) => t.budget_period);
+  reportReconciliationChanges(ctx, ledger, result.ledger, periods);
+  if (ctx.json) printJson(ctx, { removed: [...new Set(ids)] });
+  await commit(ctx, result.ledger, result.changes);
 }
 
 async function runTrends(ctx: Context): Promise<void> {

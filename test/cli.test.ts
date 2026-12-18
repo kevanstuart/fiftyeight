@@ -245,6 +245,113 @@ describe("transactions", () => {
   });
 });
 
+describe("edit", () => {
+  const cents = (text: string) => Math.round(Number(text.replace(/[R,]/g, "")) * 100);
+
+  it("saves the changes and lists the effect on an open reconciliation", async () => {
+    const file = await ledgerFile();
+    const result = await run(["edit", "levy", "--split", "solo", "--notes", "Body corporate", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Edit levy \(2027-01-05, LEVY\): split shared → solo, notes none → Body corporate/);
+    const due = /2027-01 \(open\): amount due (-?R[\d,.]+) → (-?R[\d,.]+)/.exec(result.stdout);
+    assert.ok(due !== null, result.stdout);
+    assert.equal(cents(due[1]!) - cents(due[2]!), 42_000, "42% of the R1,000 levy");
+    const saved = await loadLedger(file);
+    assert.equal(saved.transactions.find((transaction) => transaction.id === "levy")?.split, "solo");
+  });
+
+  it("edits several rows and saves a rule", async () => {
+    const file = await ledgerFile();
+    const result = await run(["edit", "petrol", "streaming", "--category", "parking", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.match(/Edit /g)?.length, 2);
+
+    const rule = await run(["edit", "petrol", "--category", "petrol", "--save-rule", "PETROL", "--ledger", file]);
+    assert.equal(rule.code, 0, rule.stderr);
+    assert.match(rule.stdout, /Add rule 1: "PETROL" → expense \(petrol\)/);
+    const saved = await loadLedger(file);
+    assert.deepEqual(saved.settings.categorization_rules[0], {
+      match: "PETROL",
+      kind: "expense",
+      direction: "out",
+      category: "petrol",
+      split: "solo",
+    });
+  });
+
+  it("asks for what a new kind needs in a terminal", async () => {
+    const file = await ledgerFile();
+    const result = await run(["edit", "settlement", "--kind", "expense", "--ledger", file], {
+      steps: [
+        { expect: /Category/, answer: "groceries" },
+        { expect: /Split/, answer: "shared" },
+        { expect: /Save to/, answer: true },
+      ],
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const refund = (await loadLedger(file)).transactions.find((transaction) => transaction.id === "settlement")!;
+    assert.deepEqual([refund.kind, refund.category, refund.split, refund.amount_cents], ["expense", "groceries", "shared", 50_000]);
+  });
+
+  it("says when nothing changes, and prints the edited rows with --json", async () => {
+    const file = await ledgerFile();
+    const same = await run(["edit", "petrol", "--split", "solo", "--ledger", file]);
+    assert.equal(same.code, 0, same.stderr);
+    assert.match(same.stdout, /Nothing to change/);
+
+    const json = await run(["edit", "petrol", "--notes", "Fuel", "--json", "--dry-run", "--ledger", file]);
+    assert.equal(json.code, 0, json.stderr);
+    assert.deepEqual((JSON.parse(json.stdout) as { id: string; notes: string }[]).map((t) => [t.id, t.notes]), [["petrol", "Fuel"]]);
+    assert.match(json.stderr, /Dry run/);
+  });
+
+  it("refuses edits that would change a settled reconciliation with exit code 1", async () => {
+    const file = await ledgerFile();
+    assert.equal((await run(["reconcile", "2027-01", "--settle", "--settlement", "settlement", "--ledger", file])).code, 0);
+    const result = await run(["edit", "levy", "--split", "solo", "--ledger", file]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /would change the settled 2027-01 reconciliation/);
+    assert.equal((await run(["edit", "petrol", "--category", "parking", "--ledger", file])).code, 0);
+  });
+
+  it("rejects bad requests with exit code 2", async () => {
+    const file = await ledgerFile();
+    for (const args of [
+      [],
+      ["nope", "--notes", "x"],
+      ["petrol"],
+      ["petrol", "--kind", "spending"],
+      ["petrol", "--category", "nope"],
+      ["petrol", "--period", "2027-13"],
+      ["petrol", "--amount", "0"],
+      ["petrol", "--description", " "],
+      ["petrol", "streaming", "--save-rule", "X"],
+      ["sweep", "--category", "groceries"],
+      ["settlement", "--kind", "income"],
+    ]) {
+      assert.equal((await run(["edit", ...args, "--ledger", file])).code, 2, args.join(" "));
+    }
+  });
+});
+
+describe("remove", () => {
+  it("removes rows added by hand, and refuses imported ones", async () => {
+    const ledger = engineLedger();
+    ledger.transactions.find((transaction) => transaction.id === "streaming")!.source = "csv";
+    const file = await ledgerFile(ledger);
+    const result = await run(["remove", "petrol", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Remove petrol \(2027-01-05, PETROL\), -R800\.00/);
+    assert.equal((await loadLedger(file)).transactions.some((transaction) => transaction.id === "petrol"), false);
+
+    const imported = await run(["remove", "streaming", "--ledger", file]);
+    assert.equal(imported.code, 1);
+    assert.match(imported.stderr, /imported; the next import of that statement would add it back/);
+    assert.equal((await run(["remove", "--ledger", file])).code, 2);
+    assert.equal((await run(["remove", "nope", "--ledger", file])).code, 2);
+  });
+});
+
 describe("status", () => {
   const periodOn = async (file: string, now: Date) => {
     const result = await run(["status", "--ledger", file, "--json"], { now });

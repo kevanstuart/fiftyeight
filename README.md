@@ -60,6 +60,8 @@ The ledger is `./budget-ledger.json`. Use `--ledger <path>` or set
 | `import <file> --account <id>` | Import a Standard Bank CSV statement |
 | `add <kind>` | Add a transaction, a spouse expense or a valuation by hand |
 | `transactions` | List transactions newest first, filtered by account, period, category, kind or text |
+| `edit <id>...` | Reclassify transactions, move them to another period, add notes, or save the change as a rule |
+| `remove <id>...` | Remove transactions you added by hand |
 | `trends [year]` | Month-by-month figures, account balances and holdings |
 | `config [section]` | Show or change accounts, schedules, budgets, categories, rules and rounding |
 | `help [command]` | Help for a command |
@@ -88,6 +90,7 @@ The code lives in `src/`:
 | `pay-cycle.ts`, `holidays.ts`, `dates.ts` | Paydays, public holidays and budget periods |
 | `csv-import.ts` | Standard Bank CSV parsing, cleaning, rules and deduplication |
 | `budget-engine.ts` | Period status, burn rate, transfers, savings and balances |
+| `edit.ts` | Editing and removing transactions, with the settled-reconciliation guard rails |
 | `reconciliation.ts` | The 58/42 settlement |
 | `reporting.ts` | Trends and holdings |
 
