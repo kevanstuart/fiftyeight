@@ -193,6 +193,7 @@
         "id": { "$ref": "#/$defs/period_id" },
         "income_expected_cents": { "$ref": "#/$defs/non_negative_cents" },
         "savings_target_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "debt_paydown_target_cents": { "$ref": "#/$defs/non_negative_cents" },
         "category_limits": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/non_negative_cents" }
@@ -359,6 +360,10 @@
         "type": { "enum": ["credit_card"] },
         "opening_balance_cents": { "$ref": "#/$defs/non_negative_cents" },
         "interest_rate_bps": { "type": "integer", "minimum": 0 },
+        "credit_limit_cents": { "$ref": "#/$defs/non_negative_cents" },
+        "min_payment_bps": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "statement_day": { "type": "integer", "minimum": 1, "maximum": 31 },
+        "payment_due_day": { "type": "integer", "minimum": 1, "maximum": 31 },
         "min_payment_cents": { "$ref": "#/$defs/non_negative_cents" },
         "account_id": { "$ref": "#/$defs/account_id" }
       }

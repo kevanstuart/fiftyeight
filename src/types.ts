@@ -139,6 +139,8 @@ export interface BudgetPeriod {
   id: PeriodId;
   income_expected_cents: Cents;
   savings_target_cents: Cents;
+  /** How much to reduce what your debts owe this period: paid in minus charged, across every debt. */
+  debt_paydown_target_cents?: Cents;
   /** Spending limit per category id. */
   category_limits: Record<string, Cents>;
 }
@@ -229,8 +231,16 @@ export interface Debt {
   type: DebtType;
   opening_balance_cents: Cents;
   interest_rate_bps: BasisPoints;
+  /** Fixed minimum payment; with `min_payment_bps`, the floor (the minimum is the larger of the two). */
   min_payment_cents: Cents;
   account_id?: AccountId;
+  credit_limit_cents?: Cents;
+  /** Minimum payment as a share of the statement balance (500 = 5%). */
+  min_payment_bps?: BasisPoints;
+  /** Day of the month the statement is issued (31 = last day). */
+  statement_day?: number;
+  /** Day of the month payment is due (31 = last day); in the statement's month when after the statement day, else the next. */
+  payment_due_day?: number;
 }
 
 /** Holdings tracked outside your accounts (e.g. a retirement fund); never counted as liquid. */

@@ -208,7 +208,36 @@ category. Limits compare against your share.
 fiftyeight config budget 2026-11 --income 30000 --target 3000 --limit groceries=4000 --limit home_loan=8000
 fiftyeight config budget 2026-12 --copy-from 2026-11               # start from last month's budget
 fiftyeight config budget 2026-12 --limit groceries=4500 --limit petrol=none
+fiftyeight config budget 2027-02 --paydown 10000                   # reduce the card by R10,000
 ```
+
+`--paydown` is optional: how much the period should reduce what your debts owe,
+measured as paid in minus charged. `status` compares it with what happened. Use
+`--paydown none` to remove it.
+
+### Credit card terms
+
+Give the card a debt record so `status` can show what it owes, how much of the
+limit is used, and whether each statement was paid in full in time:
+
+```sh
+fiftyeight config debt add card --name "Credit card" --account credit_card --rate 17.16 \
+  --credit-limit 75000 --min-percent 5 --statement-day 12 --due-day 31
+fiftyeight config debt                    # list debts and their terms
+fiftyeight config debt card --rate 18.5   # change a term; none clears an optional one
+```
+
+| Option | Meaning |
+|---|---|
+| `--rate` | Interest rate, e.g. `17.16` |
+| `--credit-limit` | The card's limit |
+| `--min-percent` | Minimum payment as a share of the statement balance |
+| `--min-payment` | A fixed minimum payment; with `--min-percent`, the minimum is the larger of the two |
+| `--statement-day` | Day of the month the statement is issued |
+| `--due-day` | Day of the month payment is due (`31` means the last day). It's in the statement's month when it falls after the statement day, otherwise the next month |
+
+The amount owed always comes from the linked account's balance, so there's
+nothing to update by hand.
 
 ### Categorization rules
 
@@ -361,6 +390,32 @@ For each category:
 
 Without a period it shows the period today falls in. The variable burn rate
 projects your day-to-day spending to the end of the period.
+
+With a card debt set up, a section for the card follows savings:
+
+```
+Credit card  ·  20.75% · limit R10,000.00
+  Owed            R2,300.00  (23.0% of limit, R7,700.00 available)
+  Last statement  R3,200.00 on 3 Jan, due 25 Jan · ✓ paid in full, no interest on purchases
+  This period     charged R2,300.00 · paid R3,200.00 · down R900.00
+  Minimum due     R160.00 ✓ paid
+Paydown target: R900.00 of R500.00 ✓
+At this period's paydown, clear by 2027-04
+```
+
+| Line | Meaning |
+|---|---|
+| Owed | What the card owes at the end of the period (or today, while it's running), and how much of the limit that uses |
+| Last statement | The latest statement balance and its due date, and what's been paid since. **✓ paid in full** means purchases cost no interest. **✗ short** after the due date means interest is charged on purchases |
+| This period | Charges, and payments and refunds, in this budget period; **down** means the card owes less than at the start |
+| Minimum due | The larger of the minimum share of the statement balance and any fixed minimum |
+| Interest | Interest and finance charges the bank billed this period (shown only when there are some) |
+| Cash advances | Cash advance fees this period. Those transactions accrue interest from the day they're made, even inside the interest-free period |
+| Paydown target | The period's net paydown against the budget's `--paydown` target |
+| Clear by | At this period's net paydown, the period the card would owe nothing (shown only when it went down) |
+
+The statement balance is worked out from posted dates, so it can differ slightly
+from the bank's figure when a transaction posts a day or two after it was made.
 
 To see the rows behind a figure, list them with `transactions`:
 
@@ -574,8 +629,21 @@ statement value:
 fiftyeight add valuation retirement_fund --value 250000 --date 2026-12-31
 ```
 
-The ledger also has `savings_goals` and `debts` sections. You edit them in the
-file directly; the CLI doesn't have commands for them yet.
+The ledger also has a `savings_goals` section. You edit it in the file
+directly; the CLI doesn't have commands for it yet.
+
+### Debt over time
+
+With a card debt set up, `trends` shows its movements month by month:
+
+```
+Credit card (net change: positive means the debt grew)
+  Period     Charged       Paid  Net change  Owed at end
+  2027-01  R2,300.00  R3,200.00    -R900.00    R2,300.00
+```
+
+"Paid" includes refunds. "Owed at end" is the balance on the last day of the
+period.
 
 ---
 
@@ -822,7 +890,13 @@ config account <id> [--suffix 1234|none] [--savings yes|no] [--status active|dor
 config schedule add --source <text> --payday-day <1-31> --from <date> [--until <date>] [--month-override <month>=<day>]...
 config schedule end <n> --until <date>
 config schedule override <n> <month>=<day>|<month>=none
-config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--limit <category>=<R>|none]...
+config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--paydown <R>|none]
+                       [--limit <category>=<R>|none]...
+config debt [list]
+config debt add <id> --name <text> --account <id> --rate <percent> [--credit-limit <R>]
+                     [--min-percent <percent>] [--min-payment <R>] [--statement-day <1-31>] [--due-day <1-31>]
+config debt <id> [--name <text>] [--rate <percent>] [--credit-limit <R>|none] [--min-percent <percent>|none]
+                 [--min-payment <R>] [--statement-day <1-31>|none] [--due-day <1-31>|none]
 config category add <id> --name <text> --pillar <pillar>
 config holiday add <date>
 config reconciliation [--round-share <R>|none] [--round-settlement <R>|none]

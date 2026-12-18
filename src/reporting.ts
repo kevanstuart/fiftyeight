@@ -16,8 +16,10 @@ import {
   unpairedTransfers,
 } from "./budget-engine.ts";
 import type { SavingsFlow, TransferGroup } from "./budget-engine.ts";
-import { addMonths, isPeriodId, parseIsoDate, toPeriodId } from "./dates.ts";
-import type { AccountId, AccountType, BasisPoints, Cents, IsoDate, Ledger, PeriodId } from "./types.ts";
+import { matchText } from "./csv-import.ts";
+import { addMonths, daysInMonth, isPeriodId, parseIsoDate, toIsoDate, toPeriodId } from "./dates.ts";
+import { getPeriodBounds } from "./pay-cycle.ts";
+import type { AccountId, AccountType, BasisPoints, Cents, Debt, IsoDate, Ledger, PeriodId } from "./types.ts";
 
 export interface PeriodRange {
   from: PeriodId;
@@ -141,6 +143,8 @@ export interface DebtPeriod {
   /** `charges − paydowns`: positive means the debt grew. */
   net_change_cents: Cents;
   min_payment_met: boolean;
+  /** Owed at the end of the period (or `asOf` if sooner); `null` when no pay schedule gives the period's end. */
+  owed_end_cents: Cents | null;
 }
 
 export interface DebtStatus {
@@ -180,6 +184,28 @@ function accountMovements(
   return movements;
 }
 
+/** The last day of `periodId`, or `asOf` when that is sooner; `null` without a pay schedule for it. */
+function periodEnd(ledger: Ledger, periodId: PeriodId, asOf: IsoDate): IsoDate | null {
+  try {
+    const end = getPeriodBounds(periodId, ledger.settings).end;
+    return end < asOf ? end : asOf;
+  } catch {
+    return null;
+  }
+}
+
+function owedAtPeriodEnd(
+  ledger: Ledger,
+  accountId: AccountId | undefined,
+  periodId: PeriodId,
+  asOf: IsoDate,
+  transfers: readonly TransferGroup[],
+): Cents | null {
+  if (accountId === undefined) return null;
+  const end = periodEnd(ledger, periodId, asOf);
+  return end === null ? null : -deriveAccountBalance(ledger, accountId, end, transfers);
+}
+
 export function debtReport(ledger: Ledger, range: PeriodRange & { asOf?: IsoDate }): DebtReport {
   const asOf = range.asOf ?? todayUtc();
   const transfers = analyseTransfers(ledger);
@@ -211,6 +237,7 @@ export function debtReport(ledger: Ledger, range: PeriodRange & { asOf?: IsoDate
         paydowns_cents: paydowns,
         net_change_cents: charges - paydowns,
         min_payment_met: paydowns >= debt.min_payment_cents,
+        owed_end_cents: owedAtPeriodEnd(ledger, account?.id, period_id, asOf, transfers),
       };
     });
 
@@ -236,6 +263,168 @@ export function debtReport(ledger: Ledger, range: PeriodRange & { asOf?: IsoDate
     total_owed_cents: debts.reduce((sum, debt) => sum + debt.balance_owed_cents, 0),
     unpaired_transfers: unpairedTransfers(ledger, range.from, range.to),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Debt status for one period
+// ---------------------------------------------------------------------------
+
+/**
+ * `nothing_due`: the statement balance was zero or in credit. `due`: not paid in
+ * full yet, before the due date. `paid_in_full`: paid by the due date, so card
+ * purchases cost no interest. `short`: the due date passed without it.
+ */
+export type StatementState = "nothing_due" | "due" | "paid_in_full" | "short";
+
+export interface StatementCheck {
+  statement_date: IsoDate;
+  due_date: IsoDate;
+  /** Owed at the end of the statement date, from posted dates. */
+  balance_cents: Cents;
+  /** Payments and refunds posted after the statement date, up to the due date (or `asOf`). */
+  paid_cents: Cents;
+  remaining_cents: Cents;
+  state: StatementState;
+}
+
+export interface DebtPeriodStatus {
+  debt_id: string;
+  name: string;
+  account_id: AccountId | null;
+  interest_rate_bps: BasisPoints;
+  /** Owed at the end of the period, or at `asOf` while it is running. */
+  owed_cents: Cents;
+  credit_limit_cents: Cents | null;
+  available_cents: Cents | null;
+  utilisation_bps: BasisPoints | null;
+  charges_cents: Cents;
+  paydowns_cents: Cents;
+  /** `paydowns − charges`: positive means the debt went down. */
+  net_paydown_cents: Cents;
+  /** The larger of the share of the statement balance and the fixed floor, never more than is owed. */
+  minimum_due_cents: Cents;
+  minimum_met: boolean;
+  /** The latest statement on or before `asOf`; `null` without `statement_day` and `payment_due_day`. */
+  statement: StatementCheck | null;
+  /** Interest and finance charges billed this period. */
+  interest_charged_cents: Cents;
+  /** Cash advance fees this period: each marks a transaction that accrues interest from its date. */
+  cash_advance_fee_count: number;
+  warnings: string[];
+}
+
+export interface DebtSummary {
+  period_id: PeriodId;
+  debts: DebtPeriodStatus[];
+  owed_cents: Cents;
+  net_paydown_cents: Cents;
+  paydown_target_cents: Cents | null;
+  /** At this period's net paydown, the period the debts would be cleared in; `null` if they didn't go down. */
+  payoff_period: PeriodId | null;
+}
+
+/** Day `day` of a month, capped to its last day. */
+function dayOfMonth(year: number, month: number, day: number): IsoDate {
+  return toIsoDate(year, month, Math.min(day, daysInMonth(year, month)));
+}
+
+/** The latest statement date on or before `asOf`, and the due date that goes with it. */
+export function statementDates(debt: Pick<Debt, "statement_day" | "payment_due_day">, asOf: IsoDate): { statement: IsoDate; due: IsoDate } | null {
+  if (debt.statement_day === undefined || debt.payment_due_day === undefined) return null;
+  const today = parseIsoDate(asOf);
+  let { year, month } = today;
+  if (dayOfMonth(year, month, debt.statement_day) > asOf) ({ year, month } = addMonths(year, month, -1));
+  const statement = dayOfMonth(year, month, debt.statement_day);
+  const dueMonth = debt.payment_due_day > debt.statement_day ? { year, month } : addMonths(year, month, 1);
+  return { statement, due: dayOfMonth(dueMonth.year, dueMonth.month, debt.payment_due_day) };
+}
+
+/** Dated signed movements on an account, including the mirror of single-leg transfers naming it. */
+function datedMovements(ledger: Ledger, accountId: AccountId, transfers: readonly TransferGroup[]): { date: IsoDate; cents: Cents }[] {
+  const movements = ledger.transactions
+    .filter((transaction) => transaction.account_id === accountId)
+    .map((transaction) => ({ date: transaction.posted_date, cents: transaction.amount_cents }));
+  for (const group of transfers) {
+    const leg = group.legs[0];
+    if (group.legs.length === 1 && leg !== undefined && leg.counterparty_account_id === accountId) {
+      movements.push({ date: leg.posted_date, cents: -leg.amount_cents });
+    }
+  }
+  return movements;
+}
+
+function minimumDue(debt: Debt, balance: Cents): Cents {
+  if (balance <= 0) return 0;
+  const share = debt.min_payment_bps === undefined ? 0 : Math.ceil((balance * debt.min_payment_bps) / 10_000);
+  return Math.min(balance, Math.max(share, debt.min_payment_cents));
+}
+
+const INTEREST_TEXT = /INTEREST|FINANCE CHARGE/;
+const CASH_ADVANCE_FEE_TEXT = /CASH ADVANCE FEE/;
+
+/** Each debt's position for one period: owed, limit, charges and payments, the latest statement, interest and minimum. */
+export function debtStatus(ledger: Ledger, periodId: PeriodId, options: { asOf?: IsoDate } = {}): DebtSummary {
+  const asOf = options.asOf ?? todayUtc();
+  const transfers = analyseTransfers(ledger);
+  const report = debtReport(ledger, { from: periodId, to: periodId, asOf });
+  const end = periodEnd(ledger, periodId, asOf) ?? asOf;
+
+  const debts = ledger.debts.map((debt, i): DebtPeriodStatus => {
+    const base = report.debts[i]!;
+    const movement = base.periods[0]!;
+    const accountId = debt.account_id;
+    const owed = accountId === undefined ? debt.opening_balance_cents : -deriveAccountBalance(ledger, accountId, end, transfers);
+    const limit = debt.credit_limit_cents ?? null;
+
+    let statement: StatementCheck | null = null;
+    const dates = statementDates(debt, end);
+    if (dates !== null && accountId !== undefined) {
+      const balance = -deriveAccountBalance(ledger, accountId, dates.statement, transfers);
+      const until = dates.due < end ? dates.due : end;
+      const paid = datedMovements(ledger, accountId, transfers)
+        .filter((m) => m.cents > 0 && m.date > dates.statement && m.date <= until)
+        .reduce((sum, m) => sum + m.cents, 0);
+      const remaining = Math.max(0, balance - paid);
+      const state: StatementState =
+        balance <= 0 ? "nothing_due" : remaining === 0 ? "paid_in_full" : end > dates.due ? "short" : "due";
+      statement = { statement_date: dates.statement, due_date: dates.due, balance_cents: balance, paid_cents: paid, remaining_cents: remaining, state };
+    }
+
+    const minimum = minimumDue(debt, statement?.balance_cents ?? owed);
+    const rows = accountId === undefined ? [] : ledger.transactions.filter((t) => t.account_id === accountId && t.budget_period === periodId);
+    const text = (t: (typeof rows)[number]) => matchText({ tx_type: t.tx_type ?? "", description: t.description_raw });
+
+    return {
+      debt_id: debt.id,
+      name: debt.name,
+      account_id: accountId ?? null,
+      interest_rate_bps: debt.interest_rate_bps,
+      owed_cents: owed,
+      credit_limit_cents: limit,
+      available_cents: limit === null ? null : limit - owed,
+      utilisation_bps: limit === null ? null : ratioBps(Math.max(0, owed), limit),
+      charges_cents: movement.charges_cents,
+      paydowns_cents: movement.paydowns_cents,
+      net_paydown_cents: movement.paydowns_cents - movement.charges_cents,
+      minimum_due_cents: minimum,
+      minimum_met: (statement?.paid_cents ?? movement.paydowns_cents) >= minimum,
+      statement,
+      interest_charged_cents: rows.filter((t) => t.amount_cents < 0 && INTEREST_TEXT.test(text(t))).reduce((sum, t) => sum - t.amount_cents, 0),
+      cash_advance_fee_count: rows.filter((t) => CASH_ADVANCE_FEE_TEXT.test(text(t))).length,
+      warnings: base.warnings,
+    };
+  });
+
+  const owed = debts.reduce((sum, debt) => sum + debt.owed_cents, 0);
+  const net = debts.reduce((sum, debt) => sum + debt.net_paydown_cents, 0);
+  const target = ledger.budget_periods.find((budget) => budget.id === periodId)?.debt_paydown_target_cents ?? null;
+  let payoff: PeriodId | null = null;
+  if (owed > 0 && net > 0) {
+    const [year, month] = periodId.split("-").map(Number) as [number, number];
+    const later = addMonths(year, month, Math.ceil(owed / net));
+    payoff = toPeriodId(later.year, later.month);
+  }
+  return { period_id: periodId, debts, owed_cents: owed, net_paydown_cents: net, paydown_target_cents: target, payoff_period: payoff };
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { getPeriodStatus } from "../src/budget-engine.ts";
 import { main, resolveLedgerPath } from "../src/cli.ts";
 import { loadLedger, saveLedger } from "../src/ledger.ts";
+import { debtStatus } from "../src/reporting.ts";
 import type { Ledger } from "../src/types.ts";
 import { matchChoice } from "../src/ui.ts";
 import type { Choice, Prompter } from "../src/ui.ts";
@@ -352,6 +353,115 @@ describe("remove", () => {
   });
 });
 
+describe("debts", () => {
+  async function cardFile(): Promise<string> {
+    const ledger = engineLedger();
+    ledger.debts = [];
+    return ledgerFile(ledger);
+  }
+
+  it("adds a card's terms, lists them and changes them", async () => {
+    const file = await cardFile();
+    const added = await run([
+      "config", "debt", "add", "card", "--name", "Credit card", "--account", "credit_card", "--rate", "17.16",
+      "--credit-limit", "75000", "--min-percent", "5%", "--statement-day", "12", "--due-day", "31", "--ledger", file,
+    ]);
+    assert.equal(added.code, 0, added.stderr);
+    assert.match(added.stdout, /Add debt card \(Credit card\) on credit_card at 17\.16%/);
+    const debt = (await loadLedger(file)).debts[0]!;
+    assert.deepEqual(debt, {
+      id: "card",
+      name: "Credit card",
+      type: "credit_card",
+      opening_balance_cents: 320_000,
+      interest_rate_bps: 1716,
+      min_payment_cents: 0,
+      account_id: "credit_card",
+      credit_limit_cents: 7_500_000,
+      min_payment_bps: 500,
+      statement_day: 12,
+      payment_due_day: 31,
+    });
+
+    const list = await run(["config", "debt", "--ledger", file]);
+    assert.match(list.stdout, /card\s+Credit card\s+credit_card\s+17\.16%\s+R75,000\.00\s+5%\s+12\s+last/);
+
+    const changed = await run(["config", "debt", "card", "--rate", "18.5", "--min-payment", "100", "--credit-limit", "none", "--ledger", file]);
+    assert.equal(changed.code, 0, changed.stderr);
+    const updated = (await loadLedger(file)).debts[0]!;
+    assert.deepEqual([updated.interest_rate_bps, updated.min_payment_cents, updated.credit_limit_cents], [1850, 10_000, undefined]);
+    assert.match((await run(["config", "show", "--ledger", file])).stdout, /Debts\n\s+Id\s+Name/);
+  });
+
+  it("rejects bad debt settings with exit code 2", async () => {
+    const file = await cardFile();
+    const add = ["config", "debt", "add", "card", "--name", "Card", "--account", "credit_card", "--rate", "17.16", "--ledger", file];
+    for (const args of [
+      ["config", "debt", "add", "card", "--name", "Card", "--ledger", file],
+      [...add.slice(0, -2), "--rate", "abc", "--ledger", file],
+      [...add, "--statement-day", "32"],
+      [...add, "--min-percent", "150"],
+      ["config", "debt", "nope", "--rate", "1", "--ledger", file],
+    ]) {
+      assert.equal((await run(args)).code, 2, args.join(" "));
+    }
+    assert.equal((await run(add)).code, 0);
+    assert.equal((await run(add)).code, 2, "already exists");
+    assert.equal((await run(["config", "debt", "card", "--ledger", file])).code, 2, "nothing to change");
+    assert.equal((await run(["config", "debt", "card", "--account", "cheque", "--ledger", file])).code, 2);
+  });
+
+  it("sets, copies and clears a budget's paydown target", async () => {
+    const file = await ledgerFile();
+    assert.equal((await run(["config", "budget", "2027-01", "--paydown", "1000", "--ledger", file])).code, 0);
+    assert.equal((await run(["config", "budget", "2027-02", "--copy-from", "2027-01", "--ledger", file])).code, 0);
+    const shown = await run(["config", "budget", "2027-02", "--ledger", file]);
+    assert.match(shown.stdout, /debt paydown target R1,000\.00/);
+    assert.equal((await run(["config", "budget", "2027-02", "--paydown", "none", "--ledger", file])).code, 0);
+    const budgets = (await loadLedger(file)).budget_periods;
+    assert.deepEqual(
+      budgets.map((budget) => [budget.id, budget.debt_paydown_target_cents]),
+      [["2027-01", 100_000], ["2027-02", undefined]],
+    );
+  });
+
+  it("shows each debt in status, with the statement check and the paydown target", async () => {
+    const ledger = engineLedger();
+    Object.assign(ledger.debts[0]!, { credit_limit_cents: 1_000_000, min_payment_bps: 500, min_payment_cents: 0, statement_day: 3, payment_due_day: 25 });
+    ledger.budget_periods.find((budget) => budget.id === "2027-01")!.debt_paydown_target_cents = 50_000;
+    const file = await ledgerFile(ledger);
+    const result = await run(["status", "2027-01", "--ledger", file]);
+    assert.equal(result.code, 0, result.stderr);
+    for (const text of [
+      "Credit card  ·  20.75% · limit R10,000.00",
+      "Owed            R2,300.00  (23.0% of limit, R7,700.00 available)",
+      "Last statement  R3,200.00 on 3 Jan, due 25 Jan · ✓ paid in full, no interest on purchases",
+      "This period     charged R2,300.00 · paid R3,200.00 · down R900.00",
+      "Minimum due     R160.00 ✓ paid",
+      "Paydown target: R900.00 of R500.00 ✓",
+      "At this period's paydown, clear by 2027-04",
+    ]) {
+      assert.ok(result.stdout.includes(text), `missing "${text}" in:\n${result.stdout}`);
+    }
+    const json = JSON.parse((await run(["status", "2027-01", "--json", "--ledger", file])).stdout) as {
+      debts: { debts: { owed_cents: number; statement: { state: string } }[] };
+    };
+    assert.equal(json.debts.debts[0]?.owed_cents, 230_000);
+    assert.equal(json.debts.debts[0]?.statement.state, "paid_in_full");
+  });
+
+  it("shows month-by-month debt movements in trends", async () => {
+    const result = await run(["trends", "2027", "--ledger", await ledgerFile()]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Credit card \(net change: positive means the debt grew\)/);
+    assert.match(result.stdout, /2027-01\s+R2,300\.00\s+R3,200\.00\s+-R900\.00\s+R2,300\.00/);
+    const json = JSON.parse((await run(["trends", "2027", "--json", "--ledger", await ledgerFile()])).stdout) as {
+      debts: { periods: { period_id: string }[] }[];
+    };
+    assert.deepEqual(json.debts[0]?.periods.map((period) => period.period_id), ["2027-01"]);
+  });
+});
+
 describe("status", () => {
   const periodOn = async (file: string, now: Date) => {
     const result = await run(["status", "--ledger", file, "--json"], { now });
@@ -366,10 +476,13 @@ describe("status", () => {
     assert.equal(await periodOn(file, new Date(2027, 0, 25, 12)), "2027-02");
   });
 
-  it("prints the engine's status as JSON", async () => {
+  it("prints the engine's status and debts as JSON", async () => {
     const file = await ledgerFile();
     const result = await run(["status", "2027-01", "--ledger", file, "--json"]);
-    assert.deepEqual(JSON.parse(result.stdout), getPeriodStatus(engineLedger(), "2027-01", { asOf: "2027-01-08" }));
+    assert.deepEqual(JSON.parse(result.stdout), {
+      ...getPeriodStatus(engineLedger(), "2027-01", { asOf: "2027-01-08" }),
+      debts: debtStatus(engineLedger(), "2027-01", { asOf: "2027-01-08" }),
+    });
   });
 
   it("renders buckets, burn, savings and unpaired transfers", async () => {
