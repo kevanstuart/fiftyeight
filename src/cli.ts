@@ -32,7 +32,7 @@ import {
   ReconciliationAlreadySettledError,
   suggestSettlements,
 } from "./reconciliation.ts";
-import { holdingsReport, trendReport } from "./reporting.ts";
+import { debtReport, debtStatus, holdingsReport, trendReport } from "./reporting.ts";
 import type { StatementBalanceCheck, TransferGroup } from "./budget-engine.ts";
 import {
   ACCOUNT_IDS,
@@ -61,9 +61,12 @@ import {
   formatCents,
   formatRand,
   formatDate,
+  formatRate,
   formatMonthOverrides,
   renderBalanceCheck,
   renderConfig,
+  renderDebts,
+  renderDebtTrend,
   renderHoldings,
   renderImportSummary,
   renderReconciliation,
@@ -261,10 +264,23 @@ transfers.`,
   config schedule add --source <text> --payday-day <1-31> --from <date> [--until <date>] [--month-override <month>=<day>]...
   config schedule end <n> --until <date>
   config schedule override <n> <month>=<day>|<month>=none
-  config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--limit <category>=<R>|none]...
+  config budget <period> [--copy-from <period>] [--income <R>] [--target <R>] [--paydown <R>|none]
+                         [--limit <category>=<R>|none]...
+  config debt [list]
+  config debt add <id> --name <text> --account <id> --rate <percent> [--credit-limit <R>]
+                       [--min-percent <percent>] [--min-payment <R>] [--statement-day <1-31>] [--due-day <1-31>]
+  config debt <id> [--name] [--rate] [--credit-limit <R>|none] [--min-percent <percent>|none] [--min-payment <R>]
+                   [--statement-day <1-31>|none] [--due-day <1-31>|none]
   config category add <id> --name <text> --pillar <pillar>
   config holiday add <date>
   config reconciliation [--round-share <R>|none] [--round-settlement <R>|none]
+
+A debt's amount owed comes from its linked account. --min-percent is the
+minimum payment as a share of the statement balance; --min-payment is a fixed
+minimum (the floor when both are set). With --statement-day and --due-day
+(31 = last day of the month), status checks whether each statement was paid in
+full by its due date. --paydown sets how much a period should reduce what your
+debts owe (paid in minus charged).
 
 --round-share 1 rounds your spouse's part of each category of shared costs
 you paid down to whole rands; --round-settlement 1000 rounds the amount due
@@ -332,6 +348,13 @@ const OPTIONS = {
   search: { type: "string" },
   last: { type: "string", short: "n" },
   "save-rule": { type: "string" },
+  paydown: { type: "string" },
+  rate: { type: "string" },
+  "credit-limit": { type: "string" },
+  "min-percent": { type: "string" },
+  "min-payment": { type: "string" },
+  "statement-day": { type: "string" },
+  "due-day": { type: "string" },
 } as const;
 
 type Values = Record<string, string | boolean | string[] | undefined>;
@@ -513,6 +536,13 @@ function parsePositiveAmount(text: string, flag: string): Cents {
   return cents;
 }
 
+/** A percentage such as `17.16` or `5%`, to basis points (at most two decimals). */
+function parseRate(text: string, flag: string): number {
+  const match = /^(\d{1,3})(?:\.(\d{1,2}))?%?$/.exec(text.trim());
+  if (match === null) throw new UsageError(`Invalid ${flag} "${text}", expected a percentage like 17.16`);
+  return Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"));
+}
+
 /**
  * After a pay schedule change, lists stored transactions the new schedules
  * would put in a different period. Stored periods are kept: they are authoritative.
@@ -643,8 +673,9 @@ async function runStatus(ctx: Context): Promise<void> {
   const ledger = await loadLedger(ctx.ledgerPath);
   const period = periodArgument(ctx, ctx.positionals[1]) ?? currentPeriod(ledger, ctx.today);
   const status = getPeriodStatus(ledger, period, { asOf: ctx.today });
-  if (ctx.json) printJson(ctx, status);
-  else ctx.out(renderStatus(status, ctx.style));
+  const debts = debtStatus(ledger, period, { asOf: ctx.today });
+  if (ctx.json) printJson(ctx, { ...status, debts });
+  else ctx.out(renderStatus(status, ctx.style, debts));
 }
 
 /** The earliest period with shared costs that isn't settled, else the current period. */
@@ -1213,14 +1244,24 @@ async function runTrends(ctx: Context): Promise<void> {
   for (const group of [...calendar.unpaired_transfers, ...marFeb.unpaired_transfers]) unpaired.set(group.group_id, group);
   const unpairedList = [...unpaired.values()].sort((a, b) => a.date.localeCompare(b.date));
 
+  const trendPeriods = [...new Set([...calendar.years, ...marFeb.years].flatMap((y) => y.months.map((m) => m.period_id)))].sort();
+  const debts =
+    trendPeriods.length === 0 || ledger.debts.length === 0
+      ? undefined
+      : debtReport(ledger, { from: trendPeriods[0]!, to: trendPeriods.at(-1)!, asOf: ctx.today });
+
   if (ctx.json) {
-    printJson(ctx, { calendar_year: calendar, mar_feb_year: marFeb, holdings, unpaired_transfers: unpairedList });
+    const debtPeriods = new Set(trendPeriods);
+    const debtJson = (debts?.debts ?? []).map((debt) => ({ ...debt, periods: debt.periods.filter((p) => debtPeriods.has(p.period_id)) }));
+    printJson(ctx, { calendar_year: calendar, mar_feb_year: marFeb, debts: debtJson, holdings, unpaired_transfers: unpairedList });
     return;
   }
+  const debtTrend = debts === undefined ? undefined : renderDebtTrend(debts, trendPeriods, ctx.style);
   ctx.out(
     [
       renderTrends(calendar, "Calendar year", ctx.style),
       renderTrends(marFeb, "Mar–Feb year", ctx.style),
+      ...(debtTrend === undefined ? [] : [debtTrend]),
       renderHoldings(holdings, ctx.style),
       renderUnpairedTransfers(unpairedList, ctx.style),
     ].join("\n\n"),
@@ -1413,12 +1454,17 @@ async function runConfig(ctx: Context): Promise<void> {
       const copyFrom = ctx.str("copy-from");
       const income = ctx.str("income");
       const target = ctx.str("target");
+      const paydown = ctx.str("paydown");
       const limits = ctx.list("limit");
-      if (copyFrom === undefined && income === undefined && target === undefined && limits.length === 0) {
+      if (copyFrom === undefined && income === undefined && target === undefined && paydown === undefined && limits.length === 0) {
         if (budget === undefined) ctx.out(`No budget is set for ${action}.`);
         else if (ctx.json) printJson(ctx, budget);
         else {
-          ctx.out(`Budget ${action}: income ${formatCents(budget.income_expected_cents)}, savings target ${formatCents(budget.savings_target_cents)}`);
+          const debtTarget =
+            budget.debt_paydown_target_cents === undefined ? "" : `, debt paydown target ${formatCents(budget.debt_paydown_target_cents)}`;
+          ctx.out(
+            `Budget ${action}: income ${formatCents(budget.income_expected_cents)}, savings target ${formatCents(budget.savings_target_cents)}${debtTarget}`,
+          );
           for (const [category, cents] of Object.entries(budget.category_limits)) ctx.out(`  ${category}: ${formatCents(cents)}`);
         }
         return;
@@ -1436,7 +1482,9 @@ async function runConfig(ctx: Context): Promise<void> {
         budget.income_expected_cents = source.income_expected_cents;
         budget.savings_target_cents = source.savings_target_cents;
         budget.category_limits = { ...source.category_limits };
-        changes.push(`Copy income, target and limits from ${copyFrom}`);
+        if (source.debt_paydown_target_cents === undefined) delete budget.debt_paydown_target_cents;
+        else budget.debt_paydown_target_cents = source.debt_paydown_target_cents;
+        changes.push(`Copy income, targets and limits from ${copyFrom}`);
       }
       if (income !== undefined) {
         budget.income_expected_cents = income === "0" ? 0 : parsePositiveAmount(income, "--income");
@@ -1445,6 +1493,15 @@ async function runConfig(ctx: Context): Promise<void> {
       if (target !== undefined) {
         budget.savings_target_cents = target === "0" ? 0 : parsePositiveAmount(target, "--target");
         changes.push(`Savings target ${formatCents(budget.savings_target_cents)}`);
+      }
+      if (paydown !== undefined) {
+        if (paydown === "none") {
+          delete budget.debt_paydown_target_cents;
+          changes.push("Remove debt paydown target");
+        } else {
+          budget.debt_paydown_target_cents = parsePositiveAmount(paydown, "--paydown");
+          changes.push(`Debt paydown target ${formatCents(budget.debt_paydown_target_cents)}`);
+        }
       }
       for (const entry of limits) {
         const [category, amount] = entry.split("=");
@@ -1460,6 +1517,103 @@ async function runConfig(ctx: Context): Promise<void> {
           changes.push(`${category} limit ${formatCents(budget.category_limits[category])}`);
         }
       }
+      await commit(ctx, updated, changes);
+      return;
+    }
+
+    case "debt":
+    case "debts": {
+      if (action === undefined || action === "list") {
+        if (rest.length > 0) throw new UsageError(`Unexpected "${rest[0]}" after config debt list`);
+        if (ctx.json) printJson(ctx, ledger.debts);
+        else ctx.out(renderDebts(ledger));
+        return;
+      }
+      const adding = action === "add";
+      const id = adding ? rest[0] : action;
+      if (id === undefined) throw new UsageError("config debt add needs an id, e.g. config debt add card");
+      if (rest.length > (adding ? 1 : 0)) throw new UsageError(`Unexpected "${rest.at(-1)}" after config debt`);
+      const debts = updated.debts;
+      let debt = debts.find((candidate) => candidate.id === id);
+      const changes: string[] = [];
+      if (adding) {
+        if (debt !== undefined) throw new UsageError(`Debt "${id}" already exists; change it with "config debt ${id}"`);
+        const name = ctx.str("name");
+        const account = ctx.str("account");
+        const rate = ctx.str("rate");
+        if (name === undefined || account === undefined || rate === undefined) {
+          throw new UsageError("config debt add needs --name, --account and --rate");
+        }
+        const accountId = oneOf(account, ACCOUNT_IDS, "account");
+        const linked = updated.accounts.find((candidate) => candidate.id === accountId)!;
+        if (debts.some((candidate) => candidate.account_id === accountId)) {
+          throw new UsageError(`Account ${accountId} already has a debt record`);
+        }
+        debt = {
+          id,
+          name,
+          type: "credit_card",
+          opening_balance_cents: Math.max(0, -linked.opening_balance_cents),
+          interest_rate_bps: parseRate(rate, "--rate"),
+          min_payment_cents: 0,
+          account_id: accountId,
+        };
+        debts.push(debt);
+        changes.push(`Add debt ${id} (${name}) on ${accountId} at ${formatRate(debt.interest_rate_bps)}`);
+      } else {
+        if (debt === undefined) throw new UsageError(`Unknown debt "${id}". Add it with "fiftyeight config debt add ${id}"`);
+        if (ctx.str("account") !== undefined) throw new UsageError("A debt's account can't change; add a new debt instead");
+        const name = ctx.str("name");
+        const rate = ctx.str("rate");
+        if (name !== undefined) {
+          debt.name = name;
+          changes.push(`Rename ${id} to "${name}"`);
+        }
+        if (rate !== undefined) {
+          debt.interest_rate_bps = parseRate(rate, "--rate");
+          changes.push(`${id} interest rate ${formatRate(debt.interest_rate_bps)}`);
+        }
+      }
+      const target = debt;
+      const optional = (
+        flag: string,
+        field: "credit_limit_cents" | "min_payment_bps" | "statement_day" | "payment_due_day",
+        parse: (text: string) => number,
+        show: (value: number) => string,
+        label: string,
+      ) => {
+        const text = ctx.str(flag);
+        if (text === undefined) return;
+        if (text === "none") {
+          delete target[field];
+          changes.push(`${id}: no ${label}`);
+        } else {
+          target[field] = parse(text);
+          changes.push(`${id} ${label} ${show(target[field])}`);
+        }
+      };
+      const day = (flag: string) => (text: string) => {
+        const value = Number(text);
+        if (!/^\d{1,2}$/.test(text) || value < 1 || value > 31) throw new UsageError(`Invalid ${flag} "${text}", expected a day from 1 to 31`);
+        return value;
+      };
+      const showDay = (value: number) => (value === 31 ? "the last day of the month" : `day ${value}`);
+      optional("credit-limit", "credit_limit_cents", (t) => parsePositiveAmount(t, "--credit-limit"), formatCents, "credit limit");
+      optional("min-percent", "min_payment_bps", (t) => parseRate(t, "--min-percent"), formatRate, "minimum payment share");
+      optional("statement-day", "statement_day", day("--statement-day"), showDay, "statement on");
+      optional("due-day", "payment_due_day", day("--due-day"), showDay, "payment due on");
+      const minPayment = ctx.str("min-payment");
+      if (minPayment !== undefined) {
+        target.min_payment_cents = minPayment === "0" ? 0 : parsePositiveAmount(minPayment, "--min-payment");
+        changes.push(`${id} fixed minimum payment ${formatCents(target.min_payment_cents)}`);
+      }
+      if (target.min_payment_bps !== undefined && target.min_payment_bps > 10_000) {
+        throw new UsageError("--min-percent can't be more than 100");
+      }
+      if ((target.statement_day === undefined) !== (target.payment_due_day === undefined)) {
+        ctx.info("Set both --statement-day and --due-day to check whether statements are paid in full.");
+      }
+      if (changes.length === 0) throw new UsageError(`Nothing to change; see "fiftyeight help config"`);
       await commit(ctx, updated, changes);
       return;
     }

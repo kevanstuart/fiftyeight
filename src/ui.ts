@@ -9,7 +9,7 @@ import type { BucketStatus, PeriodStatus, SpendingBucket, StatementBalanceCheck,
 import { matchText } from "./csv-import.ts";
 import type { ImportRow, ImportSummary } from "./csv-import.ts";
 import { parseIsoDate } from "./dates.ts";
-import type { HoldingsReport, TrendFigures, TrendReport } from "./reporting.ts";
+import type { DebtReport, DebtSummary, HoldingsReport, StatementCheck, TrendFigures, TrendReport } from "./reporting.ts";
 import type { BasisPoints, Cents, IsoDate, Ledger, Reconciliation, Transaction } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -62,6 +62,11 @@ export function formatPercent(bps: BasisPoints | null): string {
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** An interest rate or share to two decimals, dropping trailing zeros: `17.16%`, `5%`. */
+export function formatRate(bps: BasisPoints): string {
+  return `${(bps / 100).toFixed(2).replace(/\.?0+$/, "")}%`;
+}
 
 /** `24 Dec 2026`. */
 export function formatDate(date: IsoDate): string {
@@ -216,7 +221,101 @@ function renderBucket(bucket: SpendingBucket, status: PeriodStatus, style: Style
   ].join("\n");
 }
 
-export function renderStatus(status: PeriodStatus, style: Style): string {
+// ---------------------------------------------------------------------------
+// Debt
+
+function shortDate(date: IsoDate): string {
+  return formatDate(date).replace(/ \d{4}$/, "");
+}
+
+function renderStatement(check: StatementCheck, style: Style): string {
+  const head = `${formatCents(check.balance_cents)} on ${shortDate(check.statement_date)}, due ${shortDate(check.due_date)}`;
+  switch (check.state) {
+    case "nothing_due":
+      return `${head} · nothing due`;
+    case "paid_in_full":
+      return `${head} · ${style.green("✓ paid in full, no interest on purchases")}`;
+    case "due":
+      return `${head} · paid ${formatCents(check.paid_cents)} · ${formatCents(check.remaining_cents)} still to pay`;
+    case "short":
+      return `${head} · ${style.red(`✗ ${formatCents(check.remaining_cents)} short: interest is charged on purchases`)}`;
+  }
+}
+
+/** The Debt section of `status`: each debt's position, then the paydown target and payoff estimate. */
+export function renderDebtStatus(summary: DebtSummary, style: Style): string | undefined {
+  if (summary.debts.length === 0) return undefined;
+  const sections = summary.debts.map((debt) => {
+    const terms = [formatRate(debt.interest_rate_bps)];
+    if (debt.credit_limit_cents !== null) terms.push(`limit ${formatCents(debt.credit_limit_cents)}`);
+    const rows: string[][] = [];
+    const usage =
+      debt.credit_limit_cents === null
+        ? ""
+        : `  (${formatPercent(debt.utilisation_bps)} of limit, ${formatCents(debt.available_cents ?? 0)} available)`;
+    rows.push(["Owed", `${formatCents(debt.owed_cents)}${usage}`]);
+    if (debt.statement !== null) rows.push(["Last statement", renderStatement(debt.statement, style)]);
+    const net = debt.net_paydown_cents;
+    const direction = net > 0 ? `down ${formatCents(net)}` : net < 0 ? style.red(`up ${formatCents(-net)}`) : "no change";
+    rows.push(["This period", `charged ${formatCents(debt.charges_cents)} · paid ${formatCents(debt.paydowns_cents)} · ${direction}`]);
+    if (debt.minimum_due_cents > 0) {
+      rows.push(["Minimum due", `${formatCents(debt.minimum_due_cents)} ${debt.minimum_met ? style.green("✓ paid") : "not paid yet"}`]);
+    }
+    if (debt.interest_charged_cents > 0) {
+      rows.push(["Interest", style.red(`${formatCents(debt.interest_charged_cents)} charged this period`)]);
+    }
+    if (debt.cash_advance_fee_count > 0) {
+      const fees = debt.cash_advance_fee_count === 1 ? "1 cash advance fee" : `${debt.cash_advance_fee_count} cash advance fees`;
+      rows.push(["Cash advances", style.yellow(`${fees}: those transactions accrue interest from the day they're made`)]);
+    }
+    const lines = [`${style.bold(debt.name)}  ·  ${terms.join(" · ")}`, indent(table([{ header: "" }, { header: "" }], rows).replace(/^\s*\n/, ""))];
+    if (debt.warnings.length > 0) lines.push(...debt.warnings.map((warning) => `  ${style.yellow(warning)}`));
+    return lines.join("\n");
+  });
+  if (summary.paydown_target_cents !== null) {
+    const met = summary.net_paydown_cents >= summary.paydown_target_cents;
+    const progress = `${formatCents(Math.max(0, summary.net_paydown_cents))} of ${formatCents(summary.paydown_target_cents)}`;
+    sections.push(`${style.bold("Paydown target")}: ${progress} ${met ? style.green("✓") : bar(Math.max(0, summary.net_paydown_cents), summary.paydown_target_cents, 12)}`);
+  }
+  if (summary.payoff_period !== null) sections.push(`At this period's paydown, clear by ${summary.payoff_period}`);
+  return sections.join("\n");
+}
+
+/** Month-by-month debt movements for `trends`, limited to `periods`. */
+export function renderDebtTrend(report: DebtReport, periods: readonly string[], style: Style): string | undefined {
+  const wanted = new Set(periods);
+  const tables = report.debts.map((debt) => {
+    const rows = debt.periods
+      .filter((period) => wanted.has(period.period_id))
+      .map((period) => [
+        period.period_id,
+        formatCents(period.charges_cents),
+        formatCents(period.paydowns_cents),
+        period.net_change_cents > 0 ? style.red(formatCents(period.net_change_cents)) : formatCents(period.net_change_cents),
+        period.owed_end_cents === null ? "–" : formatCents(period.owed_end_cents),
+      ]);
+    if (rows.length === 0) return undefined;
+    return [
+      `${style.bold(debt.name)} ${style.dim("(net change: positive means the debt grew)")}`,
+      indent(
+        table(
+          [
+            { header: "Period" },
+            { header: "Charged", align: "right" },
+            { header: "Paid", align: "right" },
+            { header: "Net change", align: "right" },
+            { header: "Owed at end", align: "right" },
+          ],
+          rows,
+        ),
+      ),
+    ].join("\n");
+  });
+  const present = tables.filter((text): text is string => text !== undefined);
+  return present.length === 0 ? undefined : present.join("\n\n");
+}
+
+export function renderStatus(status: PeriodStatus, style: Style, debts?: DebtSummary): string {
   const lines: string[] = [];
   const header = [style.bold(`Budget period ${status.period_id}`)];
   if (status.bounds !== null) {
@@ -267,6 +366,9 @@ export function renderStatus(status: PeriodStatus, style: Style): string {
     if (account.out_cents !== 0) savingsRows.push([`Withdrawals from ${account.account_id}`, formatCents(-account.out_cents)]);
   }
   if (savingsRows.length > 0) lines.push(indent(table([{ header: "" }, { header: "", align: "right" }], savingsRows).replace(/^\s*\n/, "")));
+
+  const debtSection = debts === undefined ? undefined : renderDebtStatus(debts, style);
+  if (debtSection !== undefined) lines.push("", debtSection);
 
   const surplus = status.surplus_cents < 0 ? style.red(formatCents(status.surplus_cents)) : style.green(formatCents(status.surplus_cents));
   lines.push("", `${style.bold("Surplus")}: ${surplus}  ·  savings rate ${formatPercent(status.savings_rate_bps)}`);
@@ -683,8 +785,45 @@ export function renderConfig(ledger: Ledger, style: Style): string {
       ),
     )}`,
   );
+  sections.push(`${style.bold("Debts")}\n${renderDebts(ledger)}`);
   sections.push(`${style.bold("Categorization rules")} ${style.dim("(first match wins)")}\n${renderRules(ledger)}`);
   return sections.join("\n\n");
+}
+
+/** Debt records and their terms, for `config debt` and `config show`. */
+export function renderDebts(ledger: Pick<Ledger, "debts">): string {
+  if (ledger.debts.length === 0) return "  None. Add one with `fiftyeight config debt add`.";
+  const day = (value: number | undefined) => (value === undefined ? "" : value === 31 ? "last" : String(value));
+  return indent(
+    table(
+      [
+        { header: "Id" },
+        { header: "Name" },
+        { header: "Account" },
+        { header: "Rate", align: "right" },
+        { header: "Limit", align: "right" },
+        { header: "Minimum" },
+        { header: "Statement" },
+        { header: "Due" },
+      ],
+      ledger.debts.map((debt) => {
+        const minimum = [
+          debt.min_payment_bps === undefined ? undefined : formatRate(debt.min_payment_bps),
+          debt.min_payment_cents > 0 || debt.min_payment_bps === undefined ? formatCents(debt.min_payment_cents) : undefined,
+        ].filter(Boolean);
+        return [
+          debt.id,
+          debt.name,
+          debt.account_id ?? "",
+          formatRate(debt.interest_rate_bps),
+          debt.credit_limit_cents === undefined ? "" : formatCents(debt.credit_limit_cents),
+          minimum.join(", at least "),
+          day(debt.statement_day),
+          day(debt.payment_due_day),
+        ];
+      }),
+    ),
+  );
 }
 
 export function renderRules(ledger: Ledger): string {

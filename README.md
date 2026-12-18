@@ -17,6 +17,9 @@ spouse pays 42%.
 - **Status and trends:** spending against category limits, burn rate, savings
   progress, account balances, retirement fund valuations, and figures by
   calendar year and by Mar–Feb year.
+- **Credit card tracking:** what the card owes against its limit, whether each
+  statement was paid in full by its due date, interest and cash advance fees,
+  and progress against a paydown target.
 
 Everything is kept in one local JSON file. Nothing leaves your machine.
 
@@ -63,7 +66,7 @@ The ledger is `./budget-ledger.json`. Use `--ledger <path>` or set
 | `edit <id>...` | Reclassify transactions, move them to another period, add notes, or save the change as a rule |
 | `remove <id>...` | Remove transactions you added by hand |
 | `trends [year]` | Month-by-month figures, account balances and holdings |
-| `config [section]` | Show or change accounts, schedules, budgets, categories, rules and rounding |
+| `config [section]` | Show or change accounts, schedules, budgets, debts, categories, rules and rounding |
 | `help [command]` | Help for a command |
 
 The **[manual](docs/MANUAL.md)** covers setup, the monthly routine, how the
